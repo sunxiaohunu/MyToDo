@@ -1,5 +1,7 @@
 ﻿"""单个任务项:圆点(点击完成)+ 文字(右键编辑/删除)+ 行尾加号/折叠箭头。"""
 
+import math
+
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QLabel, QStackedWidget,
     QMenu, QFrame, QPlainTextEdit, QSizePolicy, QApplication,
@@ -7,7 +9,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt, QEvent, QTimer, QPoint, QPointF
 from PySide6.QtGui import (
     QCursor, QTextCursor, QTextLayout, QTextOption, QPainter, QColor, QPen,
-    QFont,
+    QFont, QPainterPath,
 )
 
 from .app_settings import Theme
@@ -18,6 +20,25 @@ ZWSP = "​"  # 零宽空格 U+200B,提供 QLabel 任意字符处的断行点
 TEXT_MASK = "•••"  # 隐藏任务内容时的固定掩码:不泄露字数与行数
 
 CHILD_INDENT = 16  # 子项相对父项的缩进宽度(与父项圆点直径同量级)
+
+_MENU_QSS = """
+QMenu {
+    background: rgba(40, 41, 46, 245);
+    border: 1px solid rgba(255,255,255,16);
+    border-radius: 9px;
+    padding: 5px;
+}
+QMenu::item {
+    padding: 6px 22px;
+    color: #e9e9ef;
+    font-size: 12px;
+    border-radius: 6px;
+}
+QMenu::item:selected {
+    background: rgba(94, 160, 255, 60);
+    color: #ffffff;
+}
+"""
 
 
 def wrap_for_label(text):
@@ -38,8 +59,10 @@ def wrap_for_label(text):
 
 
 class DotButton(QWidget):
-    """自绘圆形完成按钮:悬停时圈内浮现对勾预览。"""
+    """自绘圆形完成按钮:悬停时圈内浮现对勾预览,已完成时显示绿底白勾。"""
     clicked = Signal()
+
+    _DONE_COLOR = QColor("#3fb950")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -48,6 +71,8 @@ class DotButton(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setToolTip(t("task.mark_done"))
         self._hovered = False
+        self._row_hovered = False   # 整行悬停;完成行靠它恢复亮度
+        self._completed = False
         self._normal_color = QColor("#55555f")
         self._accent_color = QColor("#5ea0ff")
         self._pressed = False
@@ -58,10 +83,46 @@ class DotButton(QWidget):
         self._accent_color = theme.accent_color
         self.update()
 
+    def set_completed(self, completed):
+        completed = bool(completed)
+        if completed == self._completed:
+            return
+        self._completed = completed
+        self.setToolTip(t("task.restore") if completed else t("task.mark_done"))
+        self.update()
+
+    def set_row_hovered(self, hovered):
+        hovered = bool(hovered)
+        if hovered == self._row_hovered:
+            return
+        self._row_hovered = hovered
+        self.update()
+
+    def _completed_check_color(self):
+        """完成态的勾色:平时半透明绿,悬停整行/圆点时恢复鲜亮。"""
+        if self._hovered or self._row_hovered:
+            return QColor(self._DONE_COLOR).lighter(125)
+        color = QColor(self._DONE_COLOR)
+        color.setAlpha(150)
+        return color
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = self.rect().adjusted(2, 2, -2, -2)
+        if self._completed:
+            # 完成行只是列表里的次要信息:只画一个绿勾,不填圆底;
+            # 平时半透明,悬停整行/圆点时恢复鲜亮,把视觉重量让给未完成项。
+            pen = QPen(self._completed_check_color(), 2.0)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            cx, cy = self.width() / 2, self.height() / 2
+            p.drawLine(QPointF(cx - 4.0, cy + 0.2), QPointF(cx - 1.0, cy + 3.2))
+            p.drawLine(QPointF(cx - 1.0, cy + 3.2), QPointF(cx + 4.2, cy - 3.0))
+            p.end()
+            return
         if self._hovered:
             p.setPen(QPen(self._accent_color, 1.8))
             acc = self._accent_color
@@ -106,24 +167,39 @@ class DotButton(QWidget):
         super().mouseReleaseEvent(event)
 
 class ChevronButton(QWidget):
-    """折叠/展开子项的小箭头:展开朝下,折叠朝右。"""
+    """折叠/展开子项的小箭头:展开朝下,折叠朝右。
+
+    顶层行常驻 16px 占位(即使没有子项),这样星标/加号的横向位置
+    不会因为箭头显隐而漂移;只有真正的父项才绘制和响应点击。
+    """
     clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(16, 16)
-        self.setCursor(QCursor(Qt.PointingHandCursor))
         self.setFocusPolicy(Qt.NoFocus)
+        self._available = True      # 有子项且未锁定时才可点
         self._expanded = True
         self._hovered = False
         self._color = QColor("#8e9099")
         self._accent_color = QColor("#5ea0ff")
         self.setMouseTracking(True)
         self._sync_tooltip()
+        self._sync_cursor()
 
     def set_theme(self, theme: Theme):
         self._color = theme.icon_color
         self._accent_color = theme.accent_color
+        self.update()
+
+    def set_available(self, available):
+        available = bool(available)
+        if available == self._available:
+            return
+        self._available = available
+        if not available:
+            self._hovered = False
+        self._sync_cursor()
         self.update()
 
     def set_expanded(self, expanded):
@@ -136,7 +212,13 @@ class ChevronButton(QWidget):
         key = "task.collapse" if self._expanded else "task.expand"
         self.setToolTip(t(key))
 
+    def _sync_cursor(self):
+        shape = Qt.PointingHandCursor if self._available else Qt.ArrowCursor
+        self.setCursor(QCursor(shape))
+
     def paintEvent(self, event):
+        if not self._available:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         color = self._accent_color if self._hovered else self._color
@@ -165,7 +247,7 @@ class ChevronButton(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and self._available:
             self.clicked.emit()
             event.accept()
             return
@@ -177,6 +259,8 @@ class PlusButton(QWidget):
 
     鼠标停在整行上时才显形(平时只占位、不绘制,避免每行尾巴都挂一个符号),
     所以是否画出来由 TaskItem 的悬停状态驱动,而不是它自己的 hover。
+    占位由 TaskItem 按层级控制,和“能不能加”分开:已完成/锁定行仍占位,
+    保证整列星标对齐。
     """
     clicked = Signal()
 
@@ -184,7 +268,7 @@ class PlusButton(QWidget):
         super().__init__(parent)
         self.setFixedSize(16, 16)
         self.setFocusPolicy(Qt.NoFocus)
-        self._available = True      # 这一行能不能加子项(子项行/锁定态不能)
+        self._available = True      # 这一行能不能加子项(子项行/已完成/锁定不能)
         self._active = False        # 行被悬停时显形
         self._color = QColor("#8e9099")
         self.setToolTip(t("task.add_subtask"))
@@ -199,7 +283,6 @@ class PlusButton(QWidget):
         if available == self._available:
             return
         self._available = available
-        self.setVisible(available)      # 不可用时彻底不占位,把宽度还给文字
         if not available:
             self._active = False
         self._sync_cursor()
@@ -239,12 +322,227 @@ class PlusButton(QWidget):
         super().mousePressEvent(event)
 
 
+class StarButton(QWidget):
+    """行尾星标:点击切换重要标记。
+
+    顶层行常驻 16px 占位;平时只在悬停整行或已标星时绘制。已完成/锁定
+    的行也照常显示(锁定只读),方便回看哪些任务标过星。
+    """
+
+    clicked = Signal()
+
+    _STAR_COLOR = QColor("#f2c94c")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._available = True      # 顶层行才有星标
+        self._clickable = True      # 锁定态可看不可点
+        self._active = False        # 行被悬停时显形
+        self._starred = False
+        self._color = QColor("#8e9099")
+        self._accent_color = QColor("#5ea0ff")
+        self._sync_tooltip()
+        self._sync_cursor()
+
+    def set_theme(self, theme: Theme):
+        self._color = theme.icon_color
+        self._accent_color = theme.accent_color
+        self.update()
+
+    def starred(self):
+        return self._starred
+
+    def set_available(self, available):
+        available = bool(available)
+        if available == self._available:
+            return
+        self._available = available
+        self.setVisible(available)      # 不可用时彻底不占位,把宽度还给文字
+        if not available:
+            self._active = False
+        self._sync_cursor()
+        self.update()
+
+    def set_active(self, active):
+        active = bool(active) and self._available
+        if active == self._active:
+            return
+        self._active = active
+        self._sync_cursor()
+        self.update()
+
+    def set_clickable(self, clickable):
+        clickable = bool(clickable)
+        if clickable == self._clickable:
+            return
+        self._clickable = clickable
+        self._sync_cursor()
+        self.update()
+
+    def set_starred(self, starred):
+        starred = bool(starred)
+        if starred == self._starred:
+            return
+        self._starred = starred
+        self._sync_tooltip()
+        self._sync_cursor()
+        self.update()
+
+    def _visible(self):
+        return self._available and (self._active or self._starred)
+
+    def _sync_tooltip(self):
+        self.setToolTip(t("task.unstar") if self._starred else t("task.star"))
+
+    def _sync_cursor(self):
+        pointing = self._visible() and self._clickable
+        shape = Qt.PointingHandCursor if pointing else Qt.ArrowCursor
+        self.setCursor(QCursor(shape))
+
+    def _star_path(self):
+        cx, cy = self.width() / 2, self.height() / 2
+        outer, inner = 6.2, 2.8
+        path = QPainterPath()
+        for index in range(10):
+            radius = outer if index % 2 == 0 else inner
+            angle = math.radians(-90 + index * 36)
+            point = QPointF(
+                cx + radius * math.cos(angle),
+                cy + radius * math.sin(angle),
+            )
+            if index == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        path.closeSubpath()
+        return path
+
+    def paintEvent(self, event):
+        if not self._visible():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._starred:
+            color = QColor(self._STAR_COLOR)
+            if self._active:
+                color = color.lighter(115)
+            p.setPen(QPen(color, 1.2))
+            p.setBrush(color)
+        else:
+            color = self._accent_color if self._active else self._color
+            p.setPen(QPen(color, 1.3))
+            p.setBrush(Qt.NoBrush)
+        p.drawPath(self._star_path())
+        p.end()
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.LeftButton
+            and self._available
+            and self._clickable
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class DragHandle(QWidget):
+    """行首拖拽把手:按住即可拖动排序,不用等长按。
+
+    放在圆点左边,六点花纹提示可抓。拖动时把全局坐标交给 TaskItem,
+    复用现有的长按拖拽管线(主窗口负责重排与落盘)。
+    """
+
+    drag_started = Signal(QPoint)
+    drag_moved = Signal(QPoint)
+    drag_finished = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(12, 18)
+        self.setCursor(QCursor(Qt.OpenHandCursor))
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setToolTip(t("task.drag_handle"))
+        self._hovered = False
+        self._dragging = False
+        self._color = QColor("#8e9099")
+        self._accent_color = QColor("#5ea0ff")
+        self.setMouseTracking(True)
+
+    def set_theme(self, theme: Theme):
+        self._color = theme.icon_color
+        self._accent_color = theme.accent_color
+        self.update()
+
+    def set_dragging(self, dragging):
+        dragging = bool(dragging)
+        if dragging == self._dragging:
+            return
+        self._dragging = dragging
+        self.setCursor(QCursor(Qt.ClosedHandCursor if dragging else Qt.OpenHandCursor))
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        color = QColor(self._accent_color if (self._hovered or self._dragging) else self._color)
+        color.setAlpha(210 if (self._hovered or self._dragging) else 130)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        cx, cy = self.width() / 2, self.height() / 2
+        for row in (-1, 0, 1):
+            for col in (-1, 1):
+                p.drawEllipse(
+                    QPointF(cx + col * 2.2, cy + row * 4.2),
+                    1.2, 1.2,
+                )
+        p.end()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.set_dragging(True)
+            self.drag_started.emit(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self.drag_moved.emit(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self.set_dragging(False)
+            self.drag_finished.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class TaskItem(QWidget):
     """一行任务。
 
-    - 点圆点 → completed(task_id)
+    - 拖行首把手(或长按文字)→ 拖动排序
+    - 点圆点 → completed(task_id);已完成态点绿勾 → 主窗口撤销完成
     - 点右侧箭头 → collapse_toggled(task_id)
     - 鼠标停在行上时行尾出现小加号,点它 → subtask_requested(task_id)
+    - 顶层任务行尾有星标,点它切换重要标记 → star_toggled(task_id, starred)
     - 右键 → 编辑/折叠/删除 菜单;编辑提交且变化 → text_changed(task_id, text)
     - 编辑后文本被清空 → delete_requested(task_id)
     """
@@ -254,6 +552,7 @@ class TaskItem(QWidget):
     delete_requested = Signal(str)
     collapse_toggled = Signal(str)
     subtask_requested = Signal(str)
+    star_toggled = Signal(str, bool)
     drag_started = Signal(str, QPoint)
     drag_moved = Signal(str, QPoint)
     drag_finished = Signal(str)
@@ -265,6 +564,7 @@ class TaskItem(QWidget):
         super().__init__()
         self.task = task
         self._locked = False
+        self._completed = bool(task.completed)
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
         self._hovered = False
         self._level = task.level          # 0 = 顶层,1 = 子项
@@ -279,6 +579,7 @@ class TaskItem(QWidget):
         self._guide_color = QColor(255, 255, 255, 26)
         self._drag_color = QColor(94, 160, 255, 110)
         self._text_color = QColor("#e9e9ef")
+        self._accent_color = QColor("#5ea0ff")
         self._font_family = "Segoe UI Variable"
         self._font_size = 13
         self.setMouseTracking(True)
@@ -293,9 +594,17 @@ class TaskItem(QWidget):
         lay.setContentsMargins(12 + self._level * CHILD_INDENT, 7, 12, 7)
         lay.setSpacing(10)
 
+        # 拖拽把手:放在圆点左边,按下即进入拖拽排序
+        self.handle = DragHandle()
+        self.handle.drag_started.connect(self._on_handle_drag_started)
+        self.handle.drag_moved.connect(self._on_handle_drag_moved)
+        self.handle.drag_finished.connect(self._on_handle_drag_finished)
+        lay.addWidget(self.handle)
+
         # 圆点:QPainter 手绘正圆
         self.dot = DotButton()
-        self.dot.clicked.connect(lambda: self.completed.emit(self.task.id))
+        self.dot.set_completed(self._completed)
+        self.dot.clicked.connect(self._on_dot_clicked)
         lay.addWidget(self.dot)
 
         # 文字:展示用 QLabel;编辑用 QPlainTextEdit 懒创建(首次进入编辑才实例化,
@@ -327,17 +636,27 @@ class TaskItem(QWidget):
         self.stack.setCurrentIndex(self._LABEL_PAGE)
         lay.addWidget(self.stack, 1)
 
-        # 新建子项的加号:常驻占位,鼠标停在行上才画出来
+        # 折叠箭头:只有父项才显示,行尾三格的第一格;顶层行常驻占位保持对齐
+        self.chev = ChevronButton()
+        self.chev.clicked.connect(lambda: self.collapse_toggled.emit(self.task.id))
+        lay.addWidget(self.chev)
+
+        # 新建子项的加号:行尾三格的第二格,常驻占位,鼠标停在行上才画出来
         self.plus = PlusButton()
         self.plus.clicked.connect(lambda: self.subtask_requested.emit(self.task.id))
         lay.addWidget(self.plus)
 
-        # 折叠箭头:只有父项才显示,放在加号右侧(隐藏时不占位)
-        self.chev = ChevronButton()
-        self.chev.clicked.connect(lambda: self.collapse_toggled.emit(self.task.id))
-        self.chev.setVisible(False)
-        lay.addWidget(self.chev)
+        # 行尾星标:行尾三格的最后一格(最右),点击切换重要标记;
+        # 贴在最右边缘,星标列天然不和加号/箭头的显隐互相牵动。
+        self.star = StarButton()
+        self.star.set_starred(bool(task.starred))
+        self.star.clicked.connect(self._on_star_clicked)
+        lay.addWidget(self.star)
+
+        self._apply_text_style()
         self._sync_plus()   # 子项建出来就没有下一层,先按初始层级定好占位
+        self._sync_star()
+        self._sync_chev()
 
     # ---- 隐藏文本(隐私模式) ----
     def _display_text(self):
@@ -380,8 +699,9 @@ class TaskItem(QWidget):
             self._layout.setContentsMargins(left, m.top(), m.right(), m.bottom())
         self._apply_label_weight()
         self.chev.set_expanded(not self._collapsed)
-        self.chev.setVisible(self._has_children and not self._locked)
         self._sync_plus()
+        self._sync_star()
+        self._sync_chev()
         # 缩进、箭头、加号都会改变文字可用宽度,必须重新按宽度算一次行高:
         # 否则"刚变成父项"那一下箭头挤掉 26px,长文本会被裁掉最后一行。
         self._schedule_fit_height()
@@ -391,11 +711,70 @@ class TaskItem(QWidget):
         """拖拽时实时预览缩进层级,其余树状态保持不变。"""
         self.set_tree_state(level, self._has_children, self._collapsed)
 
+    def set_completed(self, completed):
+        """切换完成态:圆点变成绿色对号;完成后不再提供新建子项。
+
+        内联完成模式下任务留在列表里,文字整体变淡以和未完成行区分;
+        点绿勾再撤销时由主窗口处理。
+        """
+        completed = bool(completed)
+        if completed == self._completed:
+            return
+        self._completed = completed
+        self.dot.set_completed(completed)
+        self._apply_text_style()   # 完成行文字透明度跟着完成态走
+        self._sync_plus()
+        self._sync_star()
+        self._schedule_fit_height()  # 加号显隐改变文字可用宽度
+        self.update()
+
+    def _on_dot_clicked(self):
+        """锁定态只展示完成状态,点击不改变任务。"""
+        if self._locked:
+            return
+        self.completed.emit(self.task.id)
+
     def _sync_plus(self):
-        """行尾加号:子项行没有下一层,锁定态不可编辑,这两种情况都不占位。"""
-        available = self._level == 0 and not self._locked
+        """行尾加号:顶层行常驻占位(保证星标列对齐),可加时才显形和响应。"""
+        available = self._level == 0 and not self._locked and not self._completed
+        self.plus.setVisible(self._level == 0)
         self.plus.set_available(available)
         self.plus.set_active(available and self._hovered)
+
+    def _sync_chev(self):
+        """折叠箭头:顶层行常驻占位;有子项且未锁定时才绘制和响应。"""
+        occupied = self._level == 0
+        self.chev.setVisible(occupied)
+        self.chev.set_available(
+            occupied and self._has_children and not self._locked
+        )
+
+    def _sync_star(self):
+        """星标对顶层行常驻展示(已完成/锁定的行也能看到),锁定时只读。"""
+        available = self._level == 0
+        self.star.set_available(available)
+        self.star.set_clickable(available and not self._locked)
+        self.star.set_active(available and self._hovered)
+
+    def _on_star_clicked(self):
+        """切换星标并通知主窗口落盘;锁定时 StarButton 自己不会发 clicked。"""
+        self.task.starred = not bool(self.task.starred)
+        self.star.set_starred(self.task.starred)
+        self.star_toggled.emit(self.task.id, self.task.starred)
+
+    def _apply_text_style(self):
+        """完成行统一降透明度,和未完成行拉开辨识度。
+
+        只有内联完成模式(已完成任务留在主列表)才会出现完成行;
+        降透明度基于主题文字色计算。
+        """
+        if self._completed:
+            base = QColor(self._text_color)
+            self.label.setStyleSheet(
+                f"color: rgba({base.red()},{base.green()},{base.blue()},120);"
+            )
+        else:
+            self.label.setStyleSheet("")
 
     def _apply_label_weight(self):
         font = QFont(self._font_family)
@@ -448,7 +827,9 @@ class TaskItem(QWidget):
 
     def enterEvent(self, event):
         self._hovered = True
+        self.dot.set_row_hovered(True)
         self._sync_plus()
+        self._sync_star()
         self.update()
         super().enterEvent(event)
 
@@ -458,7 +839,9 @@ class TaskItem(QWidget):
         # (曾经在这里用 QCursor.pos() 做二次判断——鼠标贴着行边界缓慢移动时,
         #  取到的位置往往还在旧行里,Leave 被吞掉,结果一路划过去每行都亮着。)
         self._hovered = False
+        self.dot.set_row_hovered(False)
         self._sync_plus()
+        self._sync_star()
         self.update()
         super().leaveEvent(event)
 
@@ -475,11 +858,15 @@ class TaskItem(QWidget):
             theme.accent_color.blue(), 110,
         )
         self._text_color = theme.text_color
+        self._accent_color = theme.accent_color
         self._font_family = theme.font_family
         self._font_size = theme.font_size
+        self.handle.set_theme(theme)
         self.dot.set_theme(theme)
         self.chev.set_theme(theme)
         self.plus.set_theme(theme)
+        self.star.set_theme(theme)
+        self._apply_text_style()   # 完成行的淡色按新主题文字色重算
         self._apply_label_weight()
         self._schedule_fit_height()
         self.update()
@@ -556,18 +943,23 @@ class TaskItem(QWidget):
         self._schedule_fit_height()
 
     def _side_space(self):
-        """圆点/折叠箭头/加号占用的横向空间;隐藏后布局不再为它们留位。
+        """行首把手/圆点与行尾星标/加号/箭头的横向占用。
 
         用状态位而非 isVisible() 判断:窗口还没显示时子控件的 isVisible()
-        一律为 False,会让行高算少、文本被裁。
+        一律为 False,会让行高算少、文本被裁。顶层行尾三个槽位常驻,
+        子项行不占。
         """
         if self._locked:
-            return 0
-        space = self.dot.width() + self._layout.spacing()
-        if self._has_children:
-            space += self.chev.width() + self._layout.spacing()
+            # 锁定时把手隐藏,但圆点与行尾槽位保留,仍占位
+            space = self.dot.width() + self._layout.spacing()
+        else:
+            space = self.handle.width() + self._layout.spacing()
+            space += self.dot.width() + self._layout.spacing()
         if self._level == 0:
-            space += self.plus.width() + self._layout.spacing()
+            spacing = self._layout.spacing()
+            space += sum(
+                w.width() + spacing for w in (self.star, self.plus, self.chev)
+            )
         return space
 
     def _fit_label_height(self):
@@ -699,6 +1091,23 @@ class TaskItem(QWidget):
                     return True
         return super().eventFilter(obj, event)
 
+    def _on_handle_drag_started(self, global_pos):
+        if self._locked:
+            return
+        self._cancel_drag_gesture()
+        self._press_global_pos = global_pos
+        self._dragging = True
+        self.handle.set_dragging(True)
+        self.drag_started.emit(self.task.id, global_pos)
+        self.update()
+
+    def _on_handle_drag_moved(self, global_pos):
+        if self._dragging:
+            self.drag_moved.emit(self.task.id, global_pos)
+
+    def _on_handle_drag_finished(self):
+        self._finish_drag_gesture()
+
     def _activate_drag(self):
         if self._press_global_pos is None or self._locked:
             return
@@ -715,6 +1124,7 @@ class TaskItem(QWidget):
         was_dragging = self._dragging
         self._dragging = False
         self._cancel_drag_gesture()
+        self.handle.set_dragging(False)
         self.label.setCursor(QCursor(Qt.ArrowCursor if self._locked else Qt.IBeamCursor))
         self.update()
         if was_dragging:
@@ -729,24 +1139,7 @@ class TaskItem(QWidget):
             event.ignore()
             return
         menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background: rgba(40, 41, 46, 245);
-                border: 1px solid rgba(255,255,255,16);
-                border-radius: 9px;
-                padding: 5px;
-            }
-            QMenu::item {
-                padding: 6px 22px;
-                color: #e9e9ef;
-                font-size: 12px;
-                border-radius: 6px;
-            }
-            QMenu::item:selected {
-                background: rgba(94, 160, 255, 60);
-                color: #ffffff;
-            }
-        """)
+        menu.setStyleSheet(_MENU_QSS)
         act_edit = menu.addAction(t("task.edit"))
         act_collapse = None
         if self._has_children:
@@ -771,9 +1164,11 @@ class TaskItem(QWidget):
         else:
             self._cancel_drag_gesture()
         self._locked = locked
-        self.dot.setVisible(not locked)
-        self.chev.setVisible(self._has_children and not locked)
+        self.handle.setVisible(not locked)
+        # 圆点(完成状态)锁定后仍保留,只做展示;点击在 _on_dot_clicked 里拦截
         self._sync_plus()
+        self._sync_star()
+        self._sync_chev()
         self.label.setCursor(QCursor(Qt.ArrowCursor if locked else Qt.IBeamCursor))
         if locked and self.stack.currentIndex() == self._EDIT_PAGE:
             self._on_editing_finished()  # 提交而非丢弃已输入的文本

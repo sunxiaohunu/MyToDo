@@ -114,6 +114,8 @@ class HistoryWindow(QWidget):
         self.tree.blockSignals(True)
         self.tree.clear()
         tasks = self.store.history_tasks()
+        # 先在 store 里建一次 id -> task 索引,避免逐行 get() 把刷新拖成 O(n²)
+        by_id = {task.id: task for task in self.store.tasks}
         for task in tasks:
             status = "已删除" if task.deleted else "已完成"
             stamp = task.deleted_at or task.completed_at or task.created_at
@@ -122,7 +124,7 @@ class HistoryWindow(QWidget):
                 text = TEXT_MASK
             item = QTreeWidgetItem([
                 text,
-                self._parent_text(task),
+                self._parent_text(task, by_id),
                 status,
                 self._format_time(stamp),
             ])
@@ -134,11 +136,11 @@ class HistoryWindow(QWidget):
         self.count_label.setText(f"共 {len(tasks)} 项")
         self._update_actions()
 
-    def _parent_text(self, task):
+    def _parent_text(self, task, by_id=None):
         """历史列表按时间排序、不折叠父子,所以直接标出上级任务名。"""
         if not task.parent_id:
             return "—"
-        parent = self.store.get(task.parent_id)
+        parent = by_id.get(task.parent_id) if by_id is not None else self.store.get(task.parent_id)
         if parent is None:
             return "—"
         if self._text_hidden and parent.text:

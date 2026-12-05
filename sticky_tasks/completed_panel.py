@@ -149,6 +149,7 @@ class _CompletedRow(QFrame):
         self.hint = None         # 行尾说明:「↳ 上级任务」
         self.parent_text = ""    # 上级任务名(用来提示归属)
         self.with_parent = False # 恢复时是否要连带把上级也恢复
+        self.view_key = None     # 差量更新用:内容没变的行直接复用
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
@@ -186,6 +187,7 @@ class CompletedPanel(QWidget):
         self._row_for = {}
         self._text_for = {}  # task_id -> 任务原文(隐私模式切换时重新填充行文本)
         self._text_hidden = False
+        self._pending_entries = None  # 折叠时攒下的内容,展开再建行
         self._theme = None
 
         v = QVBoxLayout(self)
@@ -209,20 +211,48 @@ class CompletedPanel(QWidget):
         self.setStyleSheet(build_panel_qss(theme))
 
     def set_tasks(self, entries):
-        """entries: [(task, 上级任务名, 是否连带恢复上级)]。"""
-        # 清空旧行(保留末尾 stretch)
-        while self.body.count() > 1:
-            item = self.body.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        self._row_for.clear()
-        self._text_for.clear()
+        """entries: [(task, 上级任务名, 是否连带恢复上级)];立即同步行控件。"""
+        self._pending_entries = None
+        self._sync_rows(entries)
+
+    def set_pending(self, entries):
+        """面板折叠时只记下待展示内容,不建行控件,展开时 materialize() 补建。"""
+        self._pending_entries = list(entries)
+
+    def materialize(self):
+        """展开前调用:把折叠期间攒下的内容一次性建成行。"""
+        if self._pending_entries is not None:
+            entries = self._pending_entries
+            self._pending_entries = None
+            self._sync_rows(entries)
+
+    def _sync_rows(self, entries):
+        """按 task id 差量更新:内容没变的行复用,不整块重建。"""
+        self._text_for = {task.id: task.text or "" for task, _, _ in entries}
+        wanted = {}
         for task, parent_text, with_parent in entries:
-            self._text_for[task.id] = task.text or ""
+            key = (task.text or "", parent_text, with_parent)
+            row = self._row_for.get(task.id)
+            if row is not None and row.view_key == key:
+                wanted[task.id] = row
+                continue
+            if row is not None:
+                self.body.removeWidget(row)
+                row.deleteLater()
             row = self._make_row(task, parent_text, with_parent)
-            self.body.insertWidget(self.body.count() - 1, row)
-            self._row_for[task.id] = row
+            row.view_key = key
+            wanted[task.id] = row
+        for task_id, row in self._row_for.items():
+            if task_id not in wanted:
+                self.body.removeWidget(row)
+                row.deleteLater()
+        for index, row in enumerate(wanted.values()):
+            current = self.body.itemAt(index)
+            if current is not None and current.widget() is row:
+                continue
+            self.body.removeWidget(row)
+            self.body.insertWidget(index, row)
+        self._row_for = wanted
         self.body.activate()
 
     def set_text_hidden(self, hidden):

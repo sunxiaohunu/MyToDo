@@ -5,6 +5,10 @@
 层级用"扁平存储 + parent_id"表达:任务仍是一条条排在一维数组里,
 父项与子项的先后关系由数组顺序决定(父项后紧跟它的子项)。
 这样既能保住既有的简单存储格式,又能支持一层分组。
+
+多页:pages 记录页的顺序,任务用 page_id 归属某页;每页是独立的
+一组先后顺序,翻页时只看本页。旧版(纯任务数组)文件加载时整体
+归入第 1 页,保存时自动升级为新格式。
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ class Task:
     def __init__(
         self, id, text, completed=False, created_at=None, completed_at=None,
         deleted=False, deleted_at=None, parent_id=None, collapsed=False,
+        page_id=None, starred=False,
     ):
         self.id = id
         self.text = text
@@ -37,6 +42,8 @@ class Task:
         self.deleted_at = deleted_at
         self.parent_id = parent_id or None   # 上级任务 id;None 表示顶层
         self.collapsed = bool(collapsed)     # 是否折叠子项(仅对父项有意义)
+        self.page_id = page_id or ""         # 所属页 id;空 = 加载时归入第一页
+        self.starred = bool(starred)         # 星标(重要标记)
 
     def to_dict(self):
         return {
@@ -49,6 +56,8 @@ class Task:
             "deleted_at": self.deleted_at,
             "parent_id": self.parent_id,
             "collapsed": self.collapsed,
+            "page_id": self.page_id,
+            "starred": self.starred,
         }
 
     @classmethod
@@ -63,6 +72,8 @@ class Task:
             deleted_at=d.get("deleted_at"),
             parent_id=d.get("parent_id"),
             collapsed=d.get("collapsed", False),
+            page_id=d.get("page_id") or "",
+            starred=d.get("starred", False),
         )
 
     @property
@@ -77,6 +88,8 @@ class TaskStore:
     def __init__(self, path):
         self.path = Path(path)
         self.tasks = []
+        self.pages = []          # 页 id 顺序;至少一页
+        self.current_page = None # 当前页 id;UI 切页时更新并持久化
         self.load_warning = None
         self.corrupt_backup_path = None
         self.load()
@@ -84,25 +97,50 @@ class TaskStore:
     # ---- 持久化 ----
     def load(self):
         self.tasks = []
+        self.pages = []
+        self.current_page = None
         self.load_warning = None
         self.corrupt_backup_path = None
         if not self.path.exists():
+            self._normalize_pages()
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except OSError as exc:
             self.load_warning = f"任务文件读取失败：{exc}"
+            self._normalize_pages()
             return
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._quarantine_corrupt_file(f"任务文件无法解析：{exc}")
+            self._normalize_pages()
             return
-        if not isinstance(data, list):
-            self._quarantine_corrupt_file("任务文件格式错误：顶层内容必须是列表")
+        if isinstance(data, list):
+            # 旧版格式:纯任务数组,整体归入第 1 页
+            self._load_tasks(data)
+            self._normalize_pages()
             return
+        if not isinstance(data, dict):
+            self._quarantine_corrupt_file("任务文件格式错误：顶层必须是列表或对象")
+            self._normalize_pages()
+            return
+        raw_tasks = data.get("tasks")
+        if not isinstance(raw_tasks, list):
+            self._quarantine_corrupt_file("任务文件格式错误：tasks 必须是列表")
+            self._normalize_pages()
+            return
+        raw_pages = data.get("pages")
+        if isinstance(raw_pages, list):
+            self.pages = [p for p in raw_pages if isinstance(p, str) and p]
+        if isinstance(data.get("current_page"), str):
+            self.current_page = data["current_page"]
+        self._load_tasks(raw_tasks)
+        self._normalize_pages()
+
+    def _load_tasks(self, data):
         for d in data:
             try:
                 self.tasks.append(Task.from_dict(d))
-            except (KeyError, TypeError):
+            except (KeyError, TypeError, AttributeError):
                 continue  # 跳过单条坏数据
         self._normalize_tree()
 
@@ -110,11 +148,30 @@ class TaskStore:
         atomic_write_text(
             self.path,
             json.dumps(
-                [t.to_dict() for t in self.tasks],
+                {
+                    "pages": self.pages,
+                    "current_page": self.current_page,
+                    "tasks": [t.to_dict() for t in self.tasks],
+                },
                 ensure_ascii=False,
                 indent=2,
             ),
         )
+
+    def _normalize_pages(self):
+        """保证:至少一页、页 id 不重复、任务都归属现有页、当前页合法。"""
+        unique = []
+        for page_id in self.pages:
+            if page_id and page_id not in unique:
+                unique.append(page_id)
+        lost = [t for t in self.tasks if t.page_id not in unique]
+        if not unique:
+            unique.append(str(uuid.uuid4()))
+        for task in lost:
+            task.page_id = unique[0]
+        self.pages = unique
+        if self.current_page not in self.pages:
+            self.current_page = self.pages[0]
 
     def _quarantine_corrupt_file(self, reason):
         """把损坏文件移走，避免后续保存覆盖唯一的可恢复副本。"""
@@ -139,25 +196,41 @@ class TaskStore:
     def _is_active(task):
         return not task.completed and not task.deleted
 
-    def active_tasks(self):
-        return [t for t in self.tasks if self._is_active(t)]
+    @staticmethod
+    def _is_displayed(task, include_completed=False):
+        return not task.deleted and (include_completed or not task.completed)
 
-    def completed_tasks(self):
-        tasks = [t for t in self.tasks if t.completed and not t.deleted]
+    def active_tasks(self, include_completed=False, page_id=None):
+        """列表展示的任务;include_completed 时已完成任务也留在主列表里。
+
+        page_id 给出时只返回该页的任务(None = 全部页)。
+        """
+        return [
+            t for t in self.tasks
+            if self._is_displayed(t, include_completed)
+            and (page_id is None or t.page_id == page_id)
+        ]
+
+    def completed_tasks(self, page_id=None):
+        tasks = [
+            t for t in self.tasks
+            if t.completed and not t.deleted
+            and (page_id is None or t.page_id == page_id)
+        ]
         return sorted(
             tasks,
             key=lambda t: t.completed_at or t.created_at or "",
             reverse=True,
         )
 
-    def completed_entries(self):
+    def completed_entries(self, page_id=None):
         """已完成面板的数据源:[(task, 上级任务名, 是否要连带恢复上级)]。
 
         每条已完成任务各占一行(子项也单独列出来,点了就恢复它);
         但上级如果也在历史里,恢复时会先把上级带回来,子项才有位置可待。
         """
         entries = []
-        for task in self.completed_tasks():
+        for task in self.completed_tasks(page_id):
             parent = self.get(task.parent_id) if task.parent_id else None
             parent_text = (parent.text or "(空任务)") if parent is not None else ""
             with_parent = parent is not None and not self._is_active(parent)
@@ -173,12 +246,69 @@ class TaskStore:
             reverse=True,
         )
 
+    # ---- 页 ----
+    @property
+    def current_page_id(self):
+        return self.current_page or (self.pages[0] if self.pages else "")
+
+    def page_index(self, page_id=None):
+        page_id = page_id or self.current_page_id
+        try:
+            return self.pages.index(page_id)
+        except ValueError:
+            return 0
+
+    def set_current_page(self, page_id):
+        if page_id in self.pages and page_id != self.current_page:
+            self.current_page = page_id
+            self.save()
+
+    def add_page(self):
+        """在末尾新建一页并切过去,返回新页 id。"""
+        page_id = str(uuid.uuid4())
+        self.pages.append(page_id)
+        self.current_page = page_id
+        self.save()
+        return page_id
+
+    def delete_page(self, page_id=None):
+        """删除一页:页内任务(含已完成)移入历史记录,切到相邻页。
+
+        只软删除,历史窗口里还能恢复;恢复时若原页已不存在,归入当前页。
+        """
+        page_id = page_id or self.current_page_id
+        if page_id not in self.pages or len(self.pages) <= 1:
+            return False
+        index = self.pages.index(page_id)
+        stamp = datetime.now().isoformat()
+        for task in self.tasks:
+            if task.page_id != page_id or task.deleted:
+                continue
+            task.deleted = True
+            task.deleted_at = stamp
+        del self.pages[index]
+        self.current_page = self.pages[min(index, len(self.pages) - 1)]
+        self.save()
+        return True
+
+    def _ensure_task_page(self, task):
+        """原页被删后从历史恢复的任务,落到当前页,否则会变成看不见的孤儿。"""
+        if task.page_id not in self.pages:
+            task.page_id = self.current_page_id
+
     # ---- 层级 ----
     def children_of(self, task_id):
         return [t for t in self.tasks if t.parent_id == task_id]
 
     def active_children(self, task_id):
         return [t for t in self.children_of(task_id) if self._is_active(t)]
+
+    def displayed_children(self, task_id, include_completed=False):
+        """主列表里可见的子项;内联完成模式下已完成的子项也算。"""
+        return [
+            t for t in self.children_of(task_id)
+            if self._is_displayed(t, include_completed)
+        ]
 
     def descendants(self, task_id, _seen=None):
         """所有下级任务(含已完成/已删除),带环保护。"""
@@ -210,14 +340,14 @@ class TaskStore:
         ordered.extend(task for task in tasks if task.id not in known)
         return ordered
 
-    def ordered_active(self):
-        """全部活跃任务,树序(含折叠父项下的子项)。"""
-        return self._tree_order(self.active_tasks())
+    def ordered_active(self, include_completed=False, page_id=None):
+        """全部展示任务,树序(含折叠父项下的子项)。"""
+        return self._tree_order(self.active_tasks(include_completed, page_id))
 
-    def visible_active(self):
-        """列表中真正可见的活跃任务:折叠父项下的子项被跳过。"""
+    def visible_active(self, include_completed=False, page_id=None):
+        """列表中真正可见的任务:折叠父项下的子项被跳过。"""
         visible = []
-        for task in self.ordered_active():
+        for task in self.ordered_active(include_completed, page_id):
             parent = self.get(task.parent_id) if task.parent_id else None
             if parent is not None and parent.collapsed:
                 continue
@@ -262,26 +392,29 @@ class TaskStore:
         if parent is None or not self._is_active(parent):
             task.parent_id = None
 
-    def toggle_collapse(self, task_id):
+    def toggle_collapse(self, task_id, include_completed=False):
         task = self.get(task_id)
-        if task is None or not self.active_children(task_id):
+        if task is None or not self.displayed_children(task_id, include_completed):
             return None
         task.collapsed = not task.collapsed
         self.save()
         return task.collapsed
 
-    def apply_tree_layout(self, rows):
+    def apply_tree_layout(self, rows, include_completed=False, page_id=None):
         """按 [(task_id, level)] 重排任务并重设父子关系。
 
         层级 1 的任务挂到它前面最近的顶层任务下(因此数组顺序即树序)。
         用于拖拽后的整体落盘,避免逐条改父子关系时出现中间态。
+        include_completed 为 True 时,留在主列表里的已完成任务也参与排序;
+        page_id 给出时只重排该页,其余页的任务保持原位。
         """
-        active = {t.id: t for t in self.active_tasks()}
+        displayed = self.active_tasks(include_completed, page_id)
+        active = {t.id: t for t in displayed}
         ordered_ids = [task_id for task_id, _ in rows]
         if len(ordered_ids) != len(active) or set(ordered_ids) != set(active):
             return False
 
-        has_children = {task.parent_id for task in self.active_tasks() if task.parent_id}
+        has_children = {task.parent_id for task in displayed if task.parent_id}
         resolved = []
         last_top = None
         for task_id, level in rows:
@@ -297,7 +430,7 @@ class TaskStore:
         parents = {parent_id for _, parent_id in resolved if parent_id}
         reordered = iter(task for task, _ in resolved)
         self.tasks = [
-            next(reordered) if self._is_active(task) else task
+            next(reordered) if task.id in active else task
             for task in self.tasks
         ]
         for task, parent_id in resolved:
@@ -308,13 +441,16 @@ class TaskStore:
         return True
 
     # ---- 变更 ----
-    def add(self, text="", parent_id=None):
+    def add(self, text="", parent_id=None, page_id=None):
         parent = self.get(parent_id) if parent_id else None
         if parent is None or not self._is_active(parent) or parent.parent_id:
             parent_id = None
         else:
             parent.collapsed = False    # 新子项要能立刻看见
-        task = Task(id=str(uuid.uuid4()), text=text, parent_id=parent_id)
+            page_id = parent.page_id
+        if page_id is None:
+            page_id = self.current_page_id
+        task = Task(id=str(uuid.uuid4()), text=text, parent_id=parent_id, page_id=page_id)
         self.tasks.append(task)
         self.save()
         return task
@@ -324,6 +460,14 @@ class TaskStore:
         if t is not None:
             t.text = text
             self.save()
+
+    def set_starred(self, task_id, starred):
+        """设置/取消任务的星标。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        t.starred = bool(starred)
+        self.save()
 
     def complete(self, task_id):
         """完成任务;父项完成时子项一并完成,否则它们会留在列表里失去归属。"""
@@ -342,12 +486,13 @@ class TaskStore:
             self.save()
         return t
 
-    def restore(self, task_id):
+    def restore(self, task_id, keep_position=False):
         """恢复任务。
 
         - 恢复父项:连带把"同一批完成"的子项一起带回来(整组复位)
         - 恢复子项:只把上级恢复成容器,点哪条回哪条,兄弟项留在已完成里
         子项单独回升到顶层会丢掉它属于哪个分组,所以必须先把上级带回来。
+        keep_position 为 True 时原地恢复(内联完成模式下点绿勾撤销),不挪到列表末尾。
         """
         t = self.get(task_id)
         if t is None or self._is_active(t):
@@ -355,23 +500,25 @@ class TaskStore:
         if t.parent_id:
             parent = self.get(t.parent_id)
             if parent is not None and not self._is_active(parent):
-                self._restore_tasks([parent])
+                self._restore_tasks([parent], keep_position)
                 parent.collapsed = False    # 恢复出来的子项得看得见
-        self._restore_tasks([t] + self._same_batch_descendants(t))
+        self._restore_tasks([t] + self._same_batch_descendants(t), keep_position)
         return t
 
-    def _restore_tasks(self, tasks):
-        """把一批任务改回活跃,并挪到数组末尾(与 UI 追加到列表末尾一致)。"""
+    def _restore_tasks(self, tasks, keep_position=False):
+        """把一批任务改回活跃;默认挪到数组末尾(与 UI 追加到列表末尾一致)。"""
         for task in tasks:
             task.completed = False
             task.completed_at = None
             task.deleted = False
             task.deleted_at = None
+            self._ensure_task_page(task)
             self._promote_if_orphaned(task)
-        for task in tasks:
-            if task in self.tasks:
-                self.tasks.remove(task)
-        self.tasks.extend(tasks)
+        if not keep_position:
+            for task in tasks:
+                if task in self.tasks:
+                    self.tasks.remove(task)
+            self.tasks.extend(tasks)
         self.save()
 
     def _same_batch_descendants(self, task):
@@ -416,6 +563,7 @@ class TaskStore:
                 task.completed_at = None
                 task.deleted = False
                 task.deleted_at = None
+                self._ensure_task_page(task)
                 restored.append(task)
         if restored:
             # 先统一改状态,再判断孤儿:否则数组里子项排在父项前面时,
@@ -434,3 +582,16 @@ class TaskStore:
             self.tasks = [task for task in self.tasks if task.id not in ids]
             self.save()
         return removed
+
+    def replace_tasks(self, tasks, pages=None):
+        """用一批新任务整体替换现有数据(从 Markdown 加载),只落盘一次。
+
+        pages 给出时连页结构一起替换(没有则沿用当前页结构)。
+        """
+        self.tasks = list(tasks)
+        if pages is not None:
+            self.pages = list(pages)
+        self.current_page = self.pages[0] if self.pages else None
+        self._normalize_tree()
+        self._normalize_pages()
+        self.save()

@@ -225,3 +225,47 @@ def test_language_confirm_restart_now_calls_restart(app, monkeypatch):
     assert settings.language == "en"
     assert restarted == [True]                # 触发了重启
     set_language("zh")
+
+
+def test_completed_in_panel_persists_roundtrip(tmp_path):
+    path = tmp_path / "settings.json"
+    AppSettings(completed_in_panel=False).save(path)
+    assert AppSettings.load(path).completed_in_panel is False
+
+
+def test_completed_in_panel_default_true_and_invalid_rejected(tmp_path):
+    assert AppSettings().completed_in_panel is True
+    path = tmp_path / "settings.json"
+    path.write_text('{"completed_in_panel": 0}', encoding="utf-8")
+    assert AppSettings.load(path).completed_in_panel is True
+
+
+def test_completed_toggle_button_updates_setting(app):
+    settings = AppSettings()
+    window = SettingsWindow(settings)
+
+    window._completed_btn.setChecked(False)
+    assert settings.completed_in_panel is False
+    assert window._completed_btn.text().startswith("○")
+
+    window._completed_btn.setChecked(True)
+    assert settings.completed_in_panel is True
+    assert window._completed_btn.text().startswith("✓")
+
+
+def test_settings_window_clamped_into_screen(app):
+    """被系统摆到屏幕外(左下或右下)时,显示后自动收回可用区域。"""
+    window = SettingsWindow(AppSettings())
+    area = app.primaryScreen().availableGeometry()
+
+    window.move(area.right() + 200, area.bottom() + 200)
+    window.show()
+    app.processEvents()
+    assert area.contains(window.frameGeometry())
+
+    window.hide()
+    window.move(area.left() - 500, area.top() - 300)
+    window.show()
+    app.processEvents()
+    assert area.contains(window.frameGeometry())
+    window.close()

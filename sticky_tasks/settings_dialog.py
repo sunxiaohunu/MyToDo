@@ -53,6 +53,23 @@ QPushButton#actionBtn {
 QPushButton#actionBtn:hover {
     background: rgba(255,255,255,14);
 }
+QPushButton#toggleBtn {
+    text-align: left;
+    padding: 7px 10px;
+    background: rgba(255,255,255,6);
+    border: 1px solid rgba(255,255,255,16);
+    border-radius: 7px;
+    color: #c8c8d2;
+    font-size: 12px;
+}
+QPushButton#toggleBtn:hover {
+    background: rgba(255,255,255,12);
+}
+QPushButton#toggleBtn:checked {
+    background: rgba(63,185,80,52);
+    border-color: rgba(63,185,80,190);
+    color: #e9f7ec;
+}
 QSlider::groove:horizontal {
     height: 4px;
     background: rgba(255,255,255,20);
@@ -177,6 +194,36 @@ class SettingsWindow(QWidget):
         self._settings = settings
         self._build_ui()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._clamp_to_screen()
+
+    def _clamp_to_screen(self):
+        """把窗口收回到当前屏幕的可用区域内。
+
+        系统按父窗口(便签)的位置摆放独立窗口,便签贴近屏幕边缘时
+        设置窗会有一半落在屏幕外,所以每次显示后都检查一次。
+        窗口比屏幕还高/宽时对齐到左上角,保证标题栏可操作。
+        """
+        screen = (
+            QApplication.screenAt(self.frameGeometry().center())
+            or QApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        frame = self.frameGeometry()
+        if frame.width() <= area.width():
+            x = min(max(frame.x(), area.left()), area.right() - frame.width() + 1)
+        else:
+            x = area.left()
+        if frame.height() <= area.height():
+            y = min(max(frame.y(), area.top()), area.bottom() - frame.height() + 1)
+        else:
+            y = area.top()
+        if (x, y) != (frame.x(), frame.y()):
+            self.move(x, y)
+
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)
@@ -287,6 +334,19 @@ class SettingsWindow(QWidget):
 
         root.addWidget(self._separator())
 
+        # ---- 已完成任务展示方式 ----
+        self._completed_btn = QPushButton()
+        self._completed_btn.setObjectName("toggleBtn")
+        self._completed_btn.setCheckable(True)
+        self._completed_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self._completed_btn.setToolTip(t("settings.completed_in_panel_tip"))
+        self._completed_btn.setChecked(self._settings.completed_in_panel)
+        self._sync_completed_btn_text()
+        self._completed_btn.toggled.connect(self._on_completed_mode_toggled)
+        root.addWidget(self._completed_btn)
+
+        root.addWidget(self._separator())
+
         # ---- 语言 ----
         lang_row = QHBoxLayout()
         lang_row.addWidget(self._row_label(t("settings.language")))
@@ -347,6 +407,15 @@ class SettingsWindow(QWidget):
             if focused is not None:
                 focused.clearFocus()
         return super().eventFilter(obj, event)
+
+    def _sync_completed_btn_text(self):
+        mark = "✓" if self._completed_btn.isChecked() else "○"
+        self._completed_btn.setText(f"{mark}  {t('settings.completed_in_panel')}")
+
+    def _on_completed_mode_toggled(self, checked):
+        self._settings.completed_in_panel = bool(checked)
+        self._sync_completed_btn_text()
+        self.changed.emit()
 
     # ---- 语言(两段式确认:确认切换 → 提示重启) ----
     def _on_language_changed(self, index):
