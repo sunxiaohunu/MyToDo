@@ -549,3 +549,310 @@ def test_restore_many_brings_parent_and_keeps_link(tmp_path):
     assert [t.id for t in store.ordered_active()] == [parent.id, first.id]
     # 兄弟项没被选中,继续留在已完成里
     assert [t.id for t in store.completed_tasks()] == [second.id]
+
+
+def test_ordered_active_can_include_completed(tmp_path):
+    """内联完成模式:已完成任务仍按数组顺序出现在主列表数据里,默认查询不变。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    first = store.add("第一")
+    second = store.add("第二")
+    third = store.add("第三")
+    store.complete(second.id)
+
+    assert [t.id for t in store.ordered_active()] == [first.id, third.id]
+    assert [t.id for t in store.ordered_active(include_completed=True)] == [
+        first.id, second.id, third.id,
+    ]
+
+
+def test_apply_tree_layout_can_move_completed_tasks(tmp_path):
+    """include_completed=True 时完成项参与拖拽排序并落盘。"""
+    path = tmp_path / "tasks.json"
+    store = TaskStore(path)
+    first = store.add("第一")
+    second = store.add("第二")
+    store.complete(first.id)
+
+    assert store.apply_tree_layout([
+        (second.id, 0),
+        (first.id, 0),
+    ], include_completed=True) is True
+
+    assert [t.id for t in TaskStore(path).ordered_active(include_completed=True)] == [
+        second.id, first.id,
+    ]
+    # 结算面板模式仍然只看活跃项
+    assert [t.id for t in store.ordered_active()] == [second.id]
+
+
+def test_apply_tree_layout_includes_completed_children(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    parent = store.add("父")
+    child = store.add("子", parent_id=parent.id)
+    store.complete(parent.id)
+
+    rows = [(parent.id, 0), (child.id, 1)]
+    assert store.apply_tree_layout(rows, include_completed=True) is True
+    assert store.get(child.id).parent_id == parent.id
+
+
+def test_toggle_collapse_includes_completed(tmp_path):
+    """内联模式下已完成的父项仍可折叠它的子项。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    parent, first, _ = _group(store)
+    store.complete(parent.id)
+
+    assert store.toggle_collapse(parent.id) is None
+    assert store.toggle_collapse(parent.id, include_completed=True) is True
+
+
+def test_restore_keep_position(tmp_path):
+    """内联模式撤销完成时原地恢复,不把任务挪到列表末尾。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    first = store.add("第一")
+    second = store.add("第二")
+    third = store.add("第三")
+    store.complete(second.id)
+
+    store.restore(second.id, keep_position=True)
+
+    assert [t.id for t in store.ordered_active()] == [
+        first.id, second.id, third.id,
+    ]
+
+
+def test_task_star_persists_and_toggles(tmp_path):
+    path = tmp_path / "tasks.json"
+    store = TaskStore(path)
+    task = store.add("重要任务")
+    assert task.starred is False
+
+    store.set_starred(task.id, True)
+    assert TaskStore(path).get(task.id).starred is True
+
+    store.set_starred(task.id, False)
+    assert TaskStore(path).get(task.id).starred is False
+
+
+def test_markdown_roundtrip_keeps_star(tmp_path):
+    """导出时星标任务带 "⭐ " 前缀,重新加载后标记与文本都还原。"""
+    from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("重要任务")
+    store.set_starred(task.id, True)
+
+    text = export_markdown(store)
+    assert "- [ ] ⭐ 重要任务" in text
+
+    loaded = tasks_from_markdown(text)
+    assert loaded[0].starred is True
+    assert loaded[0].text == "重要任务"
+
+
+def test_markdown_export_import_roundtrip(tmp_path):
+    """导出带日期和复选框;再导入后文字、层级、完成状态保持。"""
+    from datetime import datetime
+
+    from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown
+
+    store = TaskStore(tmp_path / "tasks.json")
+    parent = store.add("买牛奶")
+    store.add("全脂", parent_id=parent.id)
+    done_parent = store.add("交水电费")
+    store.complete(done_parent.id)
+    store.add("写周报")
+
+    text = export_markdown(store, now=datetime(2026, 12, 3, 9, 5))
+    assert "2026-12-03" in text
+    assert "- [ ] 买牛奶" in text
+    assert "  - [ ] 全脂" in text
+    assert "- [x] 交水电费" in text
+
+    store.replace_tasks(tasks_from_markdown(text))
+    reloaded = store.ordered_active(include_completed=True)
+    assert [t.text for t in reloaded] == ["买牛奶", "全脂", "写周报", "交水电费"]
+    assert store.get(reloaded[1].id).parent_id == reloaded[0].id
+    assert reloaded[3].completed and not reloaded[3].deleted
+
+
+def test_markdown_import_tolerates_noise_and_flattens_extra_depth(tmp_path):
+    text = (
+        "# 随手写的标题\n"
+        "一些说明文字\n"
+        "- [ ] 完成事项\n"
+        "  - [ ] 二级\n"
+        "    - [ ] 三级\n"
+        "* [X] 星号也行\n"
+        "- [ ]   \n"
+    )
+    from sticky_tasks.markdown_io import tasks_from_markdown
+
+    tasks = tasks_from_markdown(text)
+    assert [t.text for t in tasks] == ["完成事项", "二级", "三级", "星号也行"]
+    assert tasks[3].completed is True
+
+    store = TaskStore(tmp_path / "tasks.json")
+    store.replace_tasks(tasks)
+    # 只支持两层:更深的缩进会被收成同一层的子项,不会出现第三层
+    assert store.get(tasks[2].id).parent_id == tasks[0].id
+    assert store.get(tasks[1].id).parent_id == tasks[0].id
+
+
+# ---- 多页 ----
+def test_new_store_has_one_page_and_tasks_join_it(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    assert len(store.pages) == 1
+    assert store.current_page == store.pages[0]
+
+    task = store.add("任务")
+    assert task.page_id == store.pages[0]
+
+
+def test_legacy_task_list_migrates_to_first_page(tmp_path):
+    path = tmp_path / "tasks.json"
+    path.write_text(json.dumps([
+        {"id": "t1", "text": "旧任务"},
+        {"id": "t2", "text": "旧完成", "completed": True},
+    ]), encoding="utf-8")
+
+    store = TaskStore(path)
+    assert len(store.pages) == 1
+    assert store.current_page == store.pages[0]
+    assert all(t.page_id == store.pages[0] for t in store.tasks)
+
+    store.save()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["pages"] == store.pages
+    assert data["current_page"] == store.current_page
+
+
+def test_pages_and_current_page_persist_roundtrip(tmp_path):
+    path = tmp_path / "tasks.json"
+    store = TaskStore(path)
+    page_two = store.add_page()
+    task = store.add("第二页任务")
+
+    reloaded = TaskStore(path)
+    assert reloaded.pages == store.pages
+    assert reloaded.current_page == page_two
+    assert reloaded.get(task.id).page_id == page_two
+
+
+def test_page_queries_are_independent(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    page_one = store.current_page_id
+    store.add("甲")
+    done = store.add("乙")
+    store.complete(done.id)
+
+    page_two = store.add_page()
+    store.add("丙")
+
+    assert [t.text for t in store.ordered_active(page_id=page_one)] == ["甲"]
+    assert [t.text for t in store.ordered_active(page_id=page_two)] == ["丙"]
+    assert len(store.ordered_active()) == 2          # None = 所有页
+    assert [t.text for t in store.completed_tasks(page_id=page_one)] == ["乙"]
+    assert store.completed_tasks(page_id=page_two) == []
+
+
+def test_child_added_while_on_other_page_follows_parent_page(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    page_one = store.current_page_id
+    parent = store.add("父项")
+    store.add_page()
+
+    child = store.add("子项", parent_id=parent.id)
+    assert child.page_id == page_one
+
+
+def test_delete_page_moves_tasks_to_history_and_switches(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    page_one = store.current_page_id
+    store.add("甲")
+    page_two = store.add_page()
+    pending = store.add("乙")
+    done = store.add("乙完成")
+    store.complete(done.id)
+
+    assert store.delete_page() is True
+    assert page_two not in store.pages
+    assert store.current_page_id == page_one
+    assert store.get(pending.id).deleted
+    assert store.get(done.id).deleted
+    assert [t.text for t in store.ordered_active()] == ["甲"]
+    assert store.delete_page() is False              # 最后一页不能删
+
+
+def test_restore_after_page_deleted_lands_on_current_page(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    page_one = store.current_page_id
+    store.add("甲")
+    page_two = store.add_page()
+    task = store.add("乙")
+    store.delete_page(page_two)
+
+    store.restore(task.id)
+    assert task.page_id == page_one
+    assert [t.text for t in store.ordered_active()] == ["甲", "乙"]
+
+
+# ---- Markdown 多页 ----
+def test_markdown_multipage_roundtrip_keeps_pages_and_empty_page(tmp_path):
+    from datetime import datetime
+
+    from sticky_tasks.markdown_io import export_markdown, markdown_pages
+
+    store = TaskStore(tmp_path / "tasks.json")
+    store.add("第一页任务")
+    store.add_page()
+    store.add("第二页任务")
+    store.add_page()                                 # 空页也要留住
+
+    text = export_markdown(store, now=datetime(2026, 12, 3, 9, 5))
+    assert "## 第 1 页" in text
+    assert "## 第 2 页" in text
+    assert "## 第 3 页" in text
+
+    pages, tasks = markdown_pages(text)
+    imported = TaskStore(tmp_path / "imported.json")
+    imported.replace_tasks(tasks, pages)
+
+    assert len(imported.pages) == 3
+    texts = lambda page: [t.text for t in imported.ordered_active(page_id=page)]
+    assert texts(imported.pages[0]) == ["第一页任务"]
+    assert texts(imported.pages[1]) == ["第二页任务"]
+    assert imported.ordered_active(page_id=imported.pages[2]) == []
+
+
+def test_markdown_heading_numbers_define_page_order():
+    from sticky_tasks.markdown_io import markdown_pages
+
+    text = (
+        "- [ ] 无标题任务\n"
+        "## 第 3 页\n"
+        "- [ ] 第三页任务\n"
+        "## Page 2\n"
+        "- [ ] 第二页任务\n"
+    )
+    pages, tasks = markdown_pages(text)
+    assert len(pages) == 3
+    assert tasks[0].page_id == pages[0]
+    assert tasks[1].page_id == pages[2]
+    assert tasks[2].page_id == pages[1]
+
+
+def test_markdown_legacy_file_imports_into_single_page():
+    from sticky_tasks.markdown_io import markdown_pages
+
+    pages, tasks = markdown_pages("- [ ] 甲\n  - [ ] 乙\n")
+    assert len(pages) == 1
+    assert all(task.page_id == pages[0] for task in tasks)
+
+
+def test_markdown_indent_does_not_cross_page_boundary():
+    from sticky_tasks.markdown_io import markdown_pages
+
+    pages, tasks = markdown_pages("- [ ] 甲\n## 第 2 页\n  - [ ] 乙\n")
+    assert tasks[1].page_id == pages[1]
+    assert tasks[1].parent_id is None

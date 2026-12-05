@@ -2,6 +2,7 @@
 
 import math
 import sys
+from datetime import datetime
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -22,10 +23,12 @@ else:
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QFrame,
     QApplication, QMenu, QGraphicsOpacityEffect, QAbstractButton,
+    QFileDialog, QMessageBox, QSizePolicy,
 )
 from PySide6.QtCore import (
-    Qt, QEvent, QSize, QPointF, Signal, QRectF, QPropertyAnimation, QEasingCurve,
-    QTimer,
+    Qt, QEvent, QSize, QPoint, QPointF, Signal, QRectF, QPropertyAnimation,
+    QParallelAnimationGroup, QEasingCurve, QAbstractAnimation, QTimer,
+    QStandardPaths,
 )
 from PySide6.QtGui import (
     QCursor, QPixmap, QPainter, QPainterPath, QColor, QIcon, QFont, QPen,
@@ -33,7 +36,7 @@ from PySide6.QtGui import (
 )
 
 from . import APP_NAME
-from .i18n import t
+from .i18n import t, get_language
 from .task_store import TaskStore
 from .task_item import TaskItem
 from .completed_panel import CompletedPanel
@@ -41,6 +44,11 @@ from .app_paths import SETTINGS_FILE
 from .app_settings import AppSettings, Theme
 from .settings_dialog import SettingsWindow
 from .history_window import HistoryWindow
+from .markdown_io import (
+    export_markdown as build_markdown,
+    markdown_pages,
+    weekday_label,
+)
 
 def build_qss(t: Theme) -> str:
     """根据主题动态生成 QSS。"""
@@ -56,6 +64,7 @@ def build_qss(t: Theme) -> str:
     ico_h = t.icon_hover_color
     hl = t.highlight_color
     acc = t.accent_color
+    ft = t.fixed_title_color
 
     return f"""
 QFrame#container {{
@@ -92,6 +101,13 @@ QLabel#titleLabel {{
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 2.5px;
+    font-family: "Segoe UI Variable";
+}}
+QLabel#clockLabel {{
+    color: rgba({ft.red()}, {ft.green()}, {ft.blue()}, 225);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
     font-family: "Segoe UI Variable";
 }}
 QPushButton {{ color: {txt.name()}; background: transparent; border: none; }}
@@ -133,6 +149,7 @@ QFrame#footerBar {{
     border-top: 1px solid rgba({sep.red()}, {sep.green()}, {sep.blue()}, {sep.alpha()});
     background: transparent;
 }}
+QFrame#cornerBar {{ background: transparent; border: none; }}
 QScrollArea#listScroll {{ border: none; background: transparent; }}
 QScrollArea#listScroll viewport {{ background: transparent; }}
 QWidget#listWidget {{ background: transparent; }}
@@ -159,7 +176,9 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: tran
 
 EDGE = 10           # 边 resize 检测宽度(匹配 8px 外边距)
 CORNER = 14         # 角 resize 检测范围(缩小避免与右下角设置按钮重叠)
-MIN_W, MIN_H = 220, 200
+# 底部栏固定有 时钟 + 翻页组 + 导入/导出/设置 共 8 个图标位,
+# 窄于此宽度时布局会互相叠压,所以最小宽度跟着这排按钮走。
+MIN_W, MIN_H = 300, 200
 PANEL_H = 160       # 已完成面板展开时向下扩展的高度
 
 
@@ -351,6 +370,131 @@ class EyeButton(QWidget):
         if event.button() == Qt.LeftButton:
             self.toggled.emit(not self._hidden)
 
+
+class ClockButton(QWidget):
+    """时钟按钮:切换底部栏的日期时间显示。图标始终保持灰色,开关不改配色。"""
+    toggled = Signal(bool)
+
+    def __init__(self, active=False, parent=None):
+        super().__init__(parent)
+        self._active = active
+        self._color = QColor("#8e9099")
+        self._sync_tooltip()
+
+    def set_theme(self, theme: Theme):
+        self._color = theme.icon_color
+        self.update()
+
+    def set_active(self, active):
+        self._active = active
+        self._sync_tooltip()
+        self.update()
+
+    def _sync_tooltip(self):
+        self.setToolTip(
+            t("main.clock_tooltip_on") if self._active else t("main.clock_tooltip_off"),
+        )
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(self._color, 1.5)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        # 表盘 + 时针/分针(指向 5 点方向,示意"时间")
+        p.drawEllipse(QPointF(14.0, 14.0), 7.2, 7.2)
+        p.drawLine(QPointF(14.0, 14.0), QPointF(14.0, 9.6))
+        p.drawLine(QPointF(14.0, 14.0), QPointF(17.4, 16.0))
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.toggled.emit(not self._active)
+
+
+class ClockLabel(QLabel):
+    """日期时间标签:在给定的候选文本里挑能放下的最长一条(窄窗口自动缩短)。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("clockLabel")
+        self._variants = []
+        # 宽度按候选文本的最宽一条取 sizeHint;窗口变窄时允许压缩到 0,
+        # 再按可用宽度挑更短的候选。
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if not self._variants:
+            return hint
+        fm = self.fontMetrics()
+        widest = max(self._variants, key=fm.horizontalAdvance)
+        # QSS 的 letter-spacing 已计入 fontMetrics,只留 2px 抗锯齿余量,
+        # 否则标签右侧会多出一截空白,把跟在后面的状态表情推远。
+        return QSize(fm.horizontalAdvance(widest) + 2, hint.height())
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def set_variants(self, variants):
+        self._variants = list(variants)
+        self.updateGeometry()
+
+    def _fit_avail(self, avail):
+        """按可用宽度挑文本,并把最大宽度收紧到实际文字宽度。
+
+        布局给标签的宽度往往比文字宽,多出的空白会挤开跟在后面的状态表情;
+        收紧后多余空间交给 clock_area 内部的 stretch。
+        """
+        if not self._variants:
+            return
+        fm = self.fontMetrics()
+        avail = max(0, avail)
+        text = self._variants[-1]
+        for variant in self._variants:
+            if fm.horizontalAdvance(variant) <= avail:
+                text = variant
+                break
+        if text != self.text():
+            self.setText(text)
+        need = fm.horizontalAdvance(text) + 2
+        if self.maximumWidth() != need:
+            self.setMaximumWidth(need)
+
+
+FRIDAY_EMOJI = "😃"
+
+
+class FridayFace(QWidget):
+    """周五彩蛋:底栏显示一个笑脸,纯展示,不可点击。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        font = QFont("Segoe UI Emoji")
+        font.setPixelSize(16)
+        p.setFont(font)
+        p.drawText(self.rect(), Qt.AlignCenter, FRIDAY_EMOJI)
+        p.end()
+
+
+class PageLabel(QLabel):
+    """页码标签(如 1/3):右键弹出删除本页菜单。"""
+
+    menu_requested = Signal(QPoint)
+
+    def contextMenuEvent(self, event):
+        self.menu_requested.emit(event.globalPos())
+        event.accept()
+
+
 class HeaderBar(QFrame):
     """上方栏:标题、锁头、空白拖动区域及右键菜单。"""
 
@@ -426,6 +570,10 @@ class MainWindow(QWidget):
         self._dragged_task_id = None
         self._task_drag_global_pos = None
         self._task_drag_order_changed = False
+        self._reorder_anims = {}  # task_id -> QPropertyAnimation(换位滑动)
+        self._page_fade_group = None    # 翻页淡入动画组
+        self._page_fade_targets = []    # 挂着临时透明特效的控件
+        self._last_inline_completed = not self.settings.completed_in_panel
         self._fade_pixmap = None   # 边缘羽化缓存,避免每次重绘都画 14 层矢量图形
         self._fade_key = None
         self._task_drag_scroll_timer = QTimer(self)
@@ -461,6 +609,12 @@ class MainWindow(QWidget):
         # 图钉按钮初始状态跟随持久化设置
         self.header.pin_btn.set_pinned(self.settings.always_on_top)
         v.addWidget(self.header)
+
+        # ---- 时钟:每秒刷新一次(显示位置在底部栏,见 corner_bar)----
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._clock_timer.start()
 
         # ---- 顶部分隔线 ----
         self.top_sep = QFrame()
@@ -501,7 +655,7 @@ class MainWindow(QWidget):
         self.scroll.setWidget(self.list_widget)
         v.addWidget(self.scroll, 1)
 
-        # ---- 底部:已完成按钮 + 设置齿轮(最右) ----
+        # ---- 底部:已完成按钮(独占一行,面板展开时跟随在面板上方)----
         self.footer_bar = QFrame()
         self.footer_bar.setObjectName("footerBar")
         footer_layout = QHBoxLayout(self.footer_bar)
@@ -517,17 +671,6 @@ class MainWindow(QWidget):
         self.footer_btn.clicked.connect(self.toggle_completed)
         footer_layout.addWidget(self.footer_btn, 1)
 
-        self.settings_btn = QPushButton()
-        self.settings_btn.setObjectName("settingsBtn")
-        self.settings_btn.setFixedSize(28, 28)
-        self.settings_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        self.settings_btn.setFocusPolicy(Qt.NoFocus)
-        self.settings_btn.setToolTip(t("main.settings_tooltip"))
-        self.settings_btn.setIcon(QIcon(self._gear_pixmap()))
-        self.settings_btn.setIconSize(QSize(16, 16))
-        self.settings_btn.clicked.connect(self.open_settings)
-        footer_layout.addWidget(self.settings_btn)
-
         v.addWidget(self.footer_bar)
 
         # ---- 已完成面板(在 footer 下方,默认隐藏)----
@@ -538,11 +681,121 @@ class MainWindow(QWidget):
         self.completed_panel.setVisible(False)
         v.addWidget(self.completed_panel)
 
+        # ---- 底部栏:左侧时钟,右侧 加载/导出/设置,始终贴着窗口下缘 ----
+        self.corner_bar = QFrame()
+        self.corner_bar.setObjectName("cornerBar")
+        corner_layout = QHBoxLayout(self.corner_bar)
+        corner_layout.setContentsMargins(12, 0, 6, 3)
+        corner_layout.setSpacing(2)
+
+        self.clock_btn = ClockButton(parent=self.corner_bar)
+        self.clock_btn.setFixedSize(28, 28)
+        self.clock_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.clock_btn.toggled.connect(self.set_clock_visible)
+        corner_layout.addWidget(self.clock_btn)
+
+        # 时钟文字和周五笑脸挤在一起:时钟没打开时笑脸紧贴时钟图标右侧,
+        # 打开后跟在时间文字后面,多余空间由内部 stretch 吞掉。
+        self.clock_area = QWidget(self.corner_bar)
+        clock_area_layout = QHBoxLayout(self.clock_area)
+        clock_area_layout.setContentsMargins(0, 0, 0, 0)
+        clock_area_layout.setSpacing(2)
+
+        self.clock_label = ClockLabel(self.clock_area)
+        self.clock_label.setVisible(False)
+        clock_area_layout.addWidget(self.clock_label)
+
+        self.friday_face = FridayFace(self.clock_area)
+        self.friday_face.setVisible(False)
+        clock_area_layout.addWidget(self.friday_face)
+
+        clock_area_layout.addStretch(1)
+        corner_layout.addWidget(self.clock_area, 10)
+
+        # ---- 翻页组:夹在时钟和右侧操作按钮之间,和导入导出留一点间隔 ----
+        corner_layout.addSpacing(6)
+        self.prev_page_btn = QPushButton()
+        self.prev_page_btn.setObjectName("settingsBtn")
+        self.prev_page_btn.setFixedSize(24, 24)
+        self.prev_page_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.prev_page_btn.setFocusPolicy(Qt.NoFocus)
+        self.prev_page_btn.setToolTip(t("page.prev"))
+        self.prev_page_btn.setIcon(QIcon(self._chevron_pixmap("left")))
+        self.prev_page_btn.setIconSize(QSize(14, 14))
+        self.prev_page_btn.clicked.connect(lambda: self.switch_page(-1))
+        corner_layout.addWidget(self.prev_page_btn)
+
+        self.page_label = PageLabel(self.corner_bar)
+        self.page_label.setAlignment(Qt.AlignCenter)
+        self.page_label.setFixedWidth(30)
+        self.page_label.menu_requested.connect(self._show_page_menu)
+        corner_layout.addWidget(self.page_label)
+
+        self.next_page_btn = QPushButton()
+        self.next_page_btn.setObjectName("settingsBtn")
+        self.next_page_btn.setFixedSize(24, 24)
+        self.next_page_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.next_page_btn.setFocusPolicy(Qt.NoFocus)
+        self.next_page_btn.setToolTip(t("page.next"))
+        self.next_page_btn.setIcon(QIcon(self._chevron_pixmap("right")))
+        self.next_page_btn.setIconSize(QSize(14, 14))
+        self.next_page_btn.clicked.connect(lambda: self.switch_page(1))
+        corner_layout.addWidget(self.next_page_btn)
+
+        self.add_page_btn = QPushButton()
+        self.add_page_btn.setObjectName("settingsBtn")
+        self.add_page_btn.setFixedSize(24, 24)
+        self.add_page_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.add_page_btn.setFocusPolicy(Qt.NoFocus)
+        self.add_page_btn.setToolTip(t("page.add"))
+        self.add_page_btn.setIcon(QIcon(self._plus_pixmap()))
+        self.add_page_btn.setIconSize(QSize(14, 14))
+        self.add_page_btn.clicked.connect(self.add_page)
+        corner_layout.addWidget(self.add_page_btn)
+        corner_layout.addSpacing(6)
+
+        self.import_btn = QPushButton()
+        self.import_btn.setObjectName("settingsBtn")
+        self.import_btn.setFixedSize(28, 28)
+        self.import_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.import_btn.setFocusPolicy(Qt.NoFocus)
+        self.import_btn.setToolTip(t("main.import_tooltip"))
+        self.import_btn.setIcon(QIcon(self._arrow_tray_pixmap(up=False)))
+        self.import_btn.setIconSize(QSize(16, 16))
+        self.import_btn.clicked.connect(self.import_markdown)
+        corner_layout.addWidget(self.import_btn)
+
+        self.export_btn = QPushButton()
+        self.export_btn.setObjectName("settingsBtn")
+        self.export_btn.setFixedSize(28, 28)
+        self.export_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.export_btn.setFocusPolicy(Qt.NoFocus)
+        self.export_btn.setToolTip(t("main.export_tooltip"))
+        self.export_btn.setIcon(QIcon(self._arrow_tray_pixmap(up=True)))
+        self.export_btn.setIconSize(QSize(16, 16))
+        self.export_btn.clicked.connect(self.export_markdown)
+        corner_layout.addWidget(self.export_btn)
+
+        self.settings_btn = QPushButton()
+        self.settings_btn.setObjectName("settingsBtn")
+        self.settings_btn.setFixedSize(28, 28)
+        self.settings_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.settings_btn.setFocusPolicy(Qt.NoFocus)
+        self.settings_btn.setToolTip(t("main.settings_tooltip"))
+        self.settings_btn.setIcon(QIcon(self._gear_pixmap()))
+        self.settings_btn.setIconSize(QSize(16, 16))
+        self.settings_btn.clicked.connect(self.open_settings)
+        corner_layout.addWidget(self.settings_btn)
+
+        v.addWidget(self.corner_bar)
+
+        # 首次按持久化状态决定是否显示日期时间
+        self.clock_btn.set_active(self.settings.show_clock)
+        self._apply_clock_visible(self.settings.show_clock)
+
         self.load_tasks()
         self._restore_window_geometry()
 
-        self._new_shortcut = QShortcut(QKeySequence("Ctrl+N"), self)
-        self._new_shortcut.activated.connect(self.add_task)
         self._lock_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
         self._lock_shortcut.activated.connect(self.toggle_locked)
 
@@ -563,6 +816,10 @@ class MainWindow(QWidget):
 
     def eventFilter(self, obj, event):
         et = event.type()
+        # 时钟格子变宽变窄时重新挑时间文案,并让表情包始终紧跟文字
+        if obj is getattr(self, "clock_area", None) and et == QEvent.Resize:
+            self.clock_label._fit_avail(self._clock_avail_width())
+            return False
         # footer 图标颜色随主题:hover 提亮
         if obj is self.footer_btn and not self._locked:
             if et == QEvent.Enter:
@@ -673,6 +930,10 @@ class MainWindow(QWidget):
         """无活跃任务时显示引导提示。"""
         self._empty_hint.setVisible(not self._active_items)
 
+    def _completed_inline(self):
+        """已完成任务是否留在主列表(用绿勾标识),而不是移入底部面板。"""
+        return not self.settings.completed_in_panel
+
     def load_tasks(self):
         # 清理上次退出时残留的空任务(新建后未输入即退出所致);
         # 带子项的空任务可能是没写名字的分组,不能连带子项一起清掉
@@ -682,12 +943,15 @@ class MainWindow(QWidget):
         ]
         if empty_ids:
             self.store.permanent_delete(empty_ids)
-        for t in self.store.ordered_active():
+        for t in self.store.ordered_active(
+            self._completed_inline(), self.store.current_page_id,
+        ):
             self._add_item_widget(t, focus=False, animate=False)
         self._sync_tree()
-        self.completed_panel.set_tasks(self.store.completed_entries())
+        self._refresh_completed_panel()
         self._update_footer()
         self._update_empty_hint()
+        self._refresh_pager()
 
     def _add_item_widget(self, task, focus=True, animate=True, position=None):
         item = TaskItem(task)
@@ -698,6 +962,7 @@ class MainWindow(QWidget):
         item.delete_requested.connect(self.on_delete)
         item.collapse_toggled.connect(self.on_toggle_collapse)
         item.subtask_requested.connect(self.on_add_subtask)
+        item.star_toggled.connect(self.on_star_changed)
         item.drag_started.connect(self._on_task_drag_started)
         item.drag_moved.connect(self._on_task_drag_moved)
         item.drag_finished.connect(self._on_task_drag_finished)
@@ -718,19 +983,26 @@ class MainWindow(QWidget):
     def _sync_tree(self):
         """按数据层顺序刷新行顺序、缩进、折叠箭头与可见性。
 
-        列表布局里始终保留全部活跃行(折叠的子项只是隐藏,不是移除),
+        列表布局里始终保留全部展示行(折叠的子项只是隐藏,不是移除),
         这样布局索引与树序一一对应,拖拽和缩进都不用做索引换算。
         """
-        tasks = self.store.ordered_active()
+        inline = self._completed_inline()
+        tasks = self.store.ordered_active(inline, self.store.current_page_id)
         ids = {task.id for task in tasks}
+        layout_dirty = False
         for task in tasks:
             if task.id not in self._active_items:
                 self._add_item_widget(task, focus=False, animate=True)
+                layout_dirty = True
         for tid in list(self._active_items):
             if tid not in ids:
+                anim = self._reorder_anims.pop(tid, None)
+                if anim is not None:
+                    anim.stop()
                 item = self._active_items.pop(tid)
                 self.list_layout.removeWidget(item)
                 item.deleteLater()
+                layout_dirty = True
 
         for index, task in enumerate(tasks):
             item = self._active_items[task.id]
@@ -739,18 +1011,26 @@ class MainWindow(QWidget):
                 continue
             self.list_layout.removeWidget(item)
             self.list_layout.insertWidget(index, item)
+            layout_dirty = True
 
         for task in tasks:
             item = self._active_items[task.id]
-            children = self.store.active_children(task.id)
+            children = self.store.displayed_children(task.id, inline)
             parent = self.store.get(task.parent_id) if task.parent_id else None
             item.set_tree_state(
                 1 if task.parent_id else 0,
                 bool(children),
                 task.collapsed,
             )
-            item.setVisible(not (parent is not None and parent.collapsed))
-        self.list_layout.activate()
+            visible = not (parent is not None and parent.collapsed)
+            # 窗口可见时隐藏/显示会改变布局;窗口未显示时 isVisible() 恒为 False,
+            # 不能拿它判断,交给创建时的 activate 处理。
+            if self.isVisible() and item.isVisible() != visible:
+                layout_dirty = True
+            item.setVisible(visible)
+            item.set_completed(task.completed)
+        if layout_dirty:
+            self.list_layout.activate()
         self._update_empty_hint()
 
     def _fade_in(self, item):
@@ -779,6 +1059,10 @@ class MainWindow(QWidget):
         task = self.store.get(task_id)
         if task is None:
             return
+        if task.completed:
+            # 内联完成模式下再点绿勾 = 撤销完成(而不是重复完成)
+            self.on_restore(task_id)
+            return
         children = self.store.active_children(task_id)
         if task.text.strip() == "" and not children:
             # 空任务:直接删除,不进已完成栏
@@ -786,13 +1070,13 @@ class MainWindow(QWidget):
             return
         self.store.complete(task_id)
         self._sync_tree()
-        self.completed_panel.set_tasks(self.store.completed_entries())
+        self._refresh_completed_panel()
         self._sync_expanded_panel_height()
         self._update_footer()
 
     def on_restore(self, task_id):
-        self.store.restore(task_id)
-        self.completed_panel.set_tasks(self.store.completed_entries())
+        self.store.restore(task_id, keep_position=self._completed_inline())
+        self._refresh_completed_panel()
         self._sync_expanded_panel_height()
         self._sync_tree()
         self._update_footer()
@@ -800,11 +1084,32 @@ class MainWindow(QWidget):
     def on_text_changed(self, task_id, text):
         self.store.update_text(task_id, text)
 
+    def on_star_changed(self, task_id, starred):
+        self.store.set_starred(task_id, starred)
+
+    def keyPressEvent(self, event):
+        """窗口级快捷键:Tab 新建任务,Q/E 翻页。
+
+        窗口获得键盘焦点且没在编辑任务文本时生效。编辑框会自己消费
+        字母和 Tab(保持输入法/制表符的默认行为),不会走到这里。
+        """
+        if event.modifiers() == Qt.NoModifier:
+            if event.key() == Qt.Key_Tab:
+                self.add_task()
+                return
+            if event.key() == Qt.Key_Q:
+                self.switch_page(-1)
+                return
+            if event.key() == Qt.Key_E:
+                self.switch_page(1)
+                return
+        super().keyPressEvent(event)
+
     # ---- 层级操作 ----
     def on_toggle_collapse(self, task_id):
         if self._locked:
             return
-        if self.store.toggle_collapse(task_id) is None:
+        if self.store.toggle_collapse(task_id, self._completed_inline()) is None:
             return
         self._sync_tree()
 
@@ -901,6 +1206,26 @@ class MainWindow(QWidget):
                 )
         return anchor, level
 
+    def _block_already_there(self, block, dragged, anchor, level):
+        """插入结果与现状一致时无需搬移整块。"""
+        if dragged.level != level:
+            return False
+        first = self.list_layout.indexOf(block[0])
+        if first < 0:
+            return False
+        if any(
+            self.list_layout.indexOf(widget) != first + offset
+            for offset, widget in enumerate(block)
+        ):
+            return False
+        following_index = first + len(block)
+        following = (
+            self.list_layout.itemAt(following_index).widget()
+            if following_index < self.list_layout.count()
+            else None
+        )
+        return following is (anchor if anchor is not None else self._inline_add_btn)
+
     def _reorder_dragged_task(self, global_pos):
         block = self._dragged_block()
         if not block:
@@ -910,9 +1235,14 @@ class MainWindow(QWidget):
         if dragged not in items:
             return
 
-        before = self._drag_signature()
         pointer_y = self.list_widget.mapFromGlobal(global_pos).y()
         anchor, level = self._drop_slot(items, block, pointer_y)
+        # 鼠标每动一下都会进来:落点没变就提前返回,别做移除/插回与动画
+        if self._block_already_there(block, dragged, anchor, level):
+            return
+
+        before = self._drag_signature()
+        before_geom = {item.task.id: item.geometry() for item in items}
 
         for widget in block:
             self.list_layout.removeWidget(widget)
@@ -924,12 +1254,46 @@ class MainWindow(QWidget):
             insert_at = max(0, self.list_layout.count() - 1)
         for offset, widget in enumerate(block):
             self.list_layout.insertWidget(insert_at + offset, widget)
-        self.list_layout.activate()
         dragged.set_level(level)
+        self.list_layout.activate()
+        self._animate_reorder_moves(before_geom)
         # 标志必须"一旦变过就保持":真实拖动是一小步一小步移动的,最后几步
         # 往往不改变顺序,若每次都覆盖成 False,松手时就会丢掉整次拖动。
         if self._drag_signature() != before:
             self._task_drag_order_changed = True
+
+    def _animate_reorder_moves(self, before_geom):
+        """拖拽换位时让行平滑滑到新位置(挤走),而不是瞬间跳动。
+
+        布局本身不能动画:先把布局排好拿到目标几何,再把行挪回拖动前的
+        位置,用 QPropertyAnimation 补间回去。动画期间若再次换位,会先停掉
+        旧动画并从当前实际位置重新补间。
+        """
+        for item in self._ordered_task_items():
+            old = before_geom.get(item.task.id)
+            if old is None:
+                continue
+            target = item.geometry()
+            if old.topLeft() == target.topLeft():
+                continue
+            prev = self._reorder_anims.pop(item.task.id, None)
+            if prev is not None:
+                prev.stop()
+            item.move(old.topLeft())
+            anim = QPropertyAnimation(item, b"pos", self)
+            anim.setDuration(150)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.setStartValue(old.topLeft())
+            anim.setEndValue(target.topLeft())
+            anim.finished.connect(
+                lambda tid=item.task.id, a=anim: self._forget_reorder_anim(tid, a)
+            )
+            self._reorder_anims[item.task.id] = anim
+            anim.start(QAbstractAnimation.DeleteWhenStopped)
+
+    def _forget_reorder_anim(self, task_id, anim):
+        if self._reorder_anims.get(task_id) is anim:
+            self._reorder_anims.pop(task_id, None)
 
     def _auto_scroll_task_drag(self):
         if self._dragged_task_id is None or self._task_drag_global_pos is None:
@@ -957,7 +1321,10 @@ class MainWindow(QWidget):
         self._task_drag_scroll_timer.stop()
         if self._task_drag_order_changed:
             rows = [(item.task.id, item.level) for item in self._ordered_task_items()]
-            self.store.apply_tree_layout(rows)
+            self.store.apply_tree_layout(
+                rows, self._completed_inline(),
+                page_id=self.store.current_page_id,
+            )
         self._dragged_task_id = None
         self._task_drag_global_pos = None
         self._task_drag_order_changed = False
@@ -969,6 +1336,7 @@ class MainWindow(QWidget):
         # 但它要是已经带了子项,就不能顺手把整组永久删掉
         if (
             task is not None
+            and not task.completed
             and task.text.strip() == ""
             and not self.store.active_children(task_id)
         ):
@@ -981,16 +1349,20 @@ class MainWindow(QWidget):
             return
         self._sync_tree()
         # 已完成任务删除后也要刷新面板
-        self.completed_panel.set_tasks(self.store.completed_entries())
+        self._refresh_completed_panel()
         self._sync_expanded_panel_height()
         self._update_footer()
 
     # ---- 已完成面板展开/折叠(向下扩展窗口高度,不挤压任务列表)----
     def toggle_completed(self):
+        # 内联模式没有面板可展开;但设置切到内联时仍需允许收起已展开的面板
+        if self._completed_inline() and not self._completed_expanded:
+            return
         if not self._completed_expanded:
             self._collapsed_h = self.height()
             self._completed_expanded = True
             self.completed_panel.setVisible(True)
+            self.completed_panel.materialize()
             self._expanded_panel_h = min(PANEL_H, self.completed_panel.content_height())
             self.completed_panel.setFixedHeight(self._expanded_panel_h)
             self.resize(self.width(), self._collapsed_h + self._expanded_panel_h)
@@ -1062,17 +1434,198 @@ class MainWindow(QWidget):
         y = min(max(y, available.top()), available.bottom() - height + 1)
         self.setGeometry(x, y, width, height)
 
+    # ---- 翻页 ----
+    def _page_total(self):
+        return max(1, len(self.store.pages))
+
+    def _page_number(self):
+        return self.store.page_index() + 1
+
+    def _muted_icon_color(self):
+        color = QColor(self.theme.icon_color)
+        color.setAlpha(70)
+        return color
+
+    def _refresh_pager(self):
+        index = self._page_number()
+        total = self._page_total()
+        self.page_label.setText(f"{index}/{total}")
+        self.page_label.setToolTip(t("page.tooltip", index=index, total=total))
+        self.page_label.setStyleSheet(
+            f"color: {self.theme.fixed_footer_color.name()}; font-size: 11px;"
+        )
+        has_prev = index > 1
+        has_next = index < total
+        self.prev_page_btn.setEnabled(has_prev)
+        self.next_page_btn.setEnabled(has_next)
+        # 禁用时换成普通箭头光标,免得按钮看着"可点"
+        self.prev_page_btn.setCursor(
+            QCursor(Qt.PointingHandCursor if has_prev else Qt.ArrowCursor))
+        self.next_page_btn.setCursor(
+            QCursor(Qt.PointingHandCursor if has_next else Qt.ArrowCursor))
+        self.prev_page_btn.setIcon(QIcon(self._chevron_pixmap(
+            "left", color=None if has_prev else self._muted_icon_color())))
+        self.next_page_btn.setIcon(QIcon(self._chevron_pixmap(
+            "right", color=None if has_next else self._muted_icon_color())))
+
+    def _page_completed_entries(self):
+        return self.store.completed_entries(self.store.current_page_id)
+
+    def _refresh_completed_panel(self):
+        """折叠时不建面板行控件(展开再补建),省掉完成/恢复操作的整面板重建。"""
+        if self._completed_inline():
+            self.completed_panel.set_tasks([])
+        elif self._completed_expanded:
+            self.completed_panel.set_tasks(self._page_completed_entries())
+        else:
+            self.completed_panel.set_pending(self._page_completed_entries())
+
+    def _clear_page_fade(self):
+        if self._page_fade_group is not None:
+            self._page_fade_group.stop()
+            self._page_fade_group.deleteLater()
+            self._page_fade_group = None
+        for target in self._page_fade_targets:
+            target.setGraphicsEffect(None)
+        self._page_fade_targets = []
+
+    def _reload_page_fading(self):
+        """换页后让新内容淡入,避免整块列表瞬间跳变成另一页。
+
+        先把列表(和展开中的已完成面板)压到全透明再重建,重建完
+        从当前不透明度补间到 1;连续点箭头时停掉上一段动画、复用
+        新特效重来,不会叠出多段淡入。
+        """
+        self._clear_page_fade()
+        targets = [self.list_widget]
+        if self.completed_panel.isVisible():
+            targets.append(self.completed_panel)
+        group = QParallelAnimationGroup(self)
+        for target in targets:
+            effect = QGraphicsOpacityEffect(target)
+            effect.setOpacity(0.0)
+            target.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b"opacity", group)
+            anim.setDuration(180)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            group.addAnimation(anim)
+        self._page_fade_targets = targets
+        self._page_fade_group = group
+        self._reload_task_views()
+        group.finished.connect(self._clear_page_fade)
+        group.start()
+
+    def switch_page(self, delta):
+        index = self.store.page_index() + delta
+        index = max(0, min(index, len(self.store.pages) - 1))
+        page_id = self.store.pages[index]
+        if page_id == self.store.current_page_id:
+            return
+        self.store.set_current_page(page_id)
+        self._reload_page_fading()
+
+    def add_page(self):
+        if self._locked:
+            return
+        self.store.add_page()
+        self._reload_page_fading()
+
+    def _show_page_menu(self, global_pos):
+        if self._locked:
+            return
+        menu = QMenu(self)
+        act_delete = menu.addAction(t("page.delete_menu"))
+        if len(self.store.pages) <= 1:
+            act_delete.setEnabled(False)
+        if menu.exec(global_pos) is act_delete:
+            self.delete_current_page()
+
+    def delete_current_page(self):
+        if self._locked or len(self.store.pages) <= 1:
+            return
+        index = self._page_number()
+        answer = QMessageBox.question(
+            self, t("page.delete_menu"),
+            t("page.delete_confirm", index=index),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        if self.store.delete_page():
+            self._reload_page_fading()
+
     def _footer_text(self):
-        n = len(self.store.completed_tasks())
+        n = len(self.store.completed_tasks(self.store.current_page_id))
         return t("main.completed_count", n=n)
 
     def _update_footer(self):
         self.footer_btn.setText(self._footer_text())
         # chevron 图标:折叠朝右 >,展开朝下 v;颜色与 footer 字体一致
         self.footer_btn.setIcon(QIcon(self._chevron_pixmap(self._chevron_dir())))
+        # 完成项留在主列表时,底部没有可展开的"已完成"面板
+        self.footer_btn.setVisible(not self._completed_inline())
 
     def _chevron_dir(self):
         return "down" if self._completed_expanded else "right"
+
+    # ---- 标题栏时钟 ----
+    def _clock_variants(self):
+        """由长到短的候选文本,标签按可用宽度挑第一条放得下的。"""
+        now = datetime.now()
+        wd = weekday_label(now)
+        date = now.strftime("%Y-%m-%d")
+        short = now.strftime("%m-%d")
+        hm = now.strftime("%H:%M")
+        if get_language() == "en":
+            return [
+                f"{date} {wd} {hm}", f"{short} {wd} {hm}",
+                f"{short} {hm}", f"{wd} {hm}", hm,
+            ]
+        return [
+            f"{date} {wd} {hm}", f"{short} {wd} {hm}",
+            f"{short} {hm}", f"{wd} {hm}", hm,
+        ]
+
+    def _update_clock(self):
+        # 周五笑脸不依赖时钟开关,跟着每秒的时钟节拍刷新
+        self._sync_friday_face()
+        # 窗口未显示时 isVisible() 恒为 False,用设置状态判断是否在刷新
+        if not self.settings.show_clock:
+            return
+        variants = self._clock_variants()
+        self.clock_label.set_variants(variants)
+        # 容器宽度不随文本变化,拿它的可用宽度重新挑一次,避免标签停留在最短档
+        self.clock_label._fit_avail(self._clock_avail_width())
+        self.clock_label.setToolTip(variants[0])
+
+    def _clock_avail_width(self):
+        layout = self.clock_area.layout()
+        return max(
+            0,
+            self.clock_area.width() - self.friday_face.width() - layout.spacing(),
+        )
+
+    def _sync_friday_face(self):
+        self.friday_face.setVisible(not self._locked and self._is_friday())
+
+    def _is_friday(self):
+        return datetime.now().weekday() == 4
+
+    def _apply_clock_visible(self, show):
+        # 时钟在底部栏显示,与标题栏互不影响:标题、顶部图标始终不变
+        self.clock_btn.set_active(show)
+        self.clock_label.setVisible(show)
+        if show:
+            self._update_clock()
+        self._sync_friday_face()
+
+    def set_clock_visible(self, show):
+        self.settings.show_clock = show
+        self._apply_clock_visible(show)
+        self._settings_dirty = True
+        self._settings_save_timer.start()
 
     def _chevron_pixmap(self, direction, size=14, color=None):
         """用 QPainter 画矢量 chevron:浮点坐标严格对称 + 按所在屏幕 DPR 高清渲染,不糊。"""
@@ -1097,9 +1650,32 @@ class MainWindow(QWidget):
         if direction == "down":
             p.drawLine(QPointF(cx - off2, cy - off), QPointF(cx, cy + off))
             p.drawLine(QPointF(cx, cy + off), QPointF(cx + off2, cy - off))
+        elif direction == "left":
+            p.drawLine(QPointF(cx + off, cy - off2), QPointF(cx - off, cy))
+            p.drawLine(QPointF(cx - off, cy), QPointF(cx + off, cy + off2))
         else:  # right
             p.drawLine(QPointF(cx - off, cy - off2), QPointF(cx + off, cy))
             p.drawLine(QPointF(cx + off, cy), QPointF(cx - off, cy + off2))
+        p.end()
+        return pm
+
+    def _plus_pixmap(self, size=16, color=None):
+        """新建页图标:与图标组同一笔触的细加号。"""
+        if color is None:
+            color = self.theme.icon_color
+        dpr = self._screen_dpr()
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(color, max(1.4, size * 0.14))
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        cx = cy = size / 2.0
+        arm = size * 0.30
+        p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+        p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
         p.end()
         return pm
 
@@ -1154,6 +1730,97 @@ class MainWindow(QWidget):
         p.end()
         return pm
 
+    def _arrow_tray_pixmap(self, up, size=16, color=None):
+        """导出/加载图标:托盘 + 向上(导出)/向下(加载)箭头。"""
+        if color is None:
+            color = self.theme.icon_color
+        dpr = self._screen_dpr()
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(color, max(1.3, size * 0.09))
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        s = size / 16.0
+        # 托盘:底部 U 形
+        p.drawLine(QPointF(3.2 * s, 9.2 * s), QPointF(3.2 * s, 12.6 * s))
+        p.drawLine(QPointF(3.2 * s, 12.6 * s), QPointF(12.8 * s, 12.6 * s))
+        p.drawLine(QPointF(12.8 * s, 12.6 * s), QPointF(12.8 * s, 9.2 * s))
+        cx = 8.0 * s
+        if up:
+            tip, tail = 4.2 * s, 10.9 * s
+            head = 6.4 * s
+        else:
+            tip, tail = 10.9 * s, 4.2 * s
+            head = 8.7 * s
+        p.drawLine(QPointF(cx, tail), QPointF(cx, tip))
+        p.drawLine(QPointF(cx - 2.3 * s, head), QPointF(cx, tip))
+        p.drawLine(QPointF(cx + 2.3 * s, head), QPointF(cx, tip))
+        p.end()
+        return pm
+
+    # ---- Markdown 导出/加载 ----
+    def _default_dir(self):
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        return docs or str(Path.home())
+
+    def export_markdown(self):
+        """把当前全部任务存为带日期的 Markdown 文件(可选保存位置)。"""
+        if self._locked:
+            return
+        name = f"MyToDo-{datetime.now():%Y-%m-%d}.md"
+        path, _ = QFileDialog.getSaveFileName(
+            self, t("main.export_dialog_title"),
+            str(Path(self._default_dir()) / name),
+            "Markdown (*.md);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(build_markdown(self.store), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(
+                self, t("main.export_dialog_title"),
+                t("main.export_failed", err=exc),
+            )
+
+    def import_markdown(self):
+        """选择 Markdown 文件,用其中的任务整体替换当前数据。"""
+        if self._locked:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, t("main.import_dialog_title"), self._default_dir(),
+            "Markdown (*.md *.markdown);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            QMessageBox.warning(
+                self, t("main.import_dialog_title"),
+                t("main.import_failed", err=exc),
+            )
+            return
+        pages, tasks = markdown_pages(text)
+        if not tasks:
+            QMessageBox.information(
+                self, t("main.import_dialog_title"), t("main.import_empty"),
+            )
+            return
+        answer = QMessageBox.question(
+            self, t("main.import_dialog_title"), t("main.import_confirm"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.store.replace_tasks(tasks, pages)
+        self._reload_task_views()
+
     # ---- 设置 ----
     def open_settings(self):
         win = getattr(self, "_settings_win", None)
@@ -1186,18 +1853,34 @@ class MainWindow(QWidget):
             self.list_layout.removeWidget(item)
             item.deleteLater()
         self._active_items.clear()
-        for task in self.store.ordered_active():
+        for task in self.store.ordered_active(
+            self._completed_inline(), self.store.current_page_id,
+        ):
             self._add_item_widget(task, focus=False, animate=False)
         self._sync_tree()
-        self.completed_panel.set_tasks(self.store.completed_entries())
+        self._refresh_completed_panel()
         self._sync_expanded_panel_height()
         self._update_footer()
+        self._refresh_pager()
 
     def _on_settings_changed(self):
         """设置变动立即预览，短时间内的连续磁盘写入合并保存。"""
         self.apply_theme()
+        self._sync_completed_mode()
         self._settings_dirty = True
         self._settings_save_timer.start()
+
+    def _sync_completed_mode(self):
+        """完成项"移入面板 / 留在列表"模式切换后重建列表与底部按钮。"""
+        inline = self._completed_inline()
+        if inline == self._last_inline_completed:
+            return
+        self._last_inline_completed = inline
+        if inline and self._completed_expanded:
+            self.toggle_completed()
+        self._refresh_completed_panel()
+        self._sync_tree()
+        self._update_footer()
 
     def _snapshot_geometry(self):
         """把当前窗口位置/大小写入 settings(展开态折算回折叠态)。"""
@@ -1241,8 +1924,15 @@ class MainWindow(QWidget):
         # 图钉与眼睛
         self.header.pin_btn.set_theme(t)
         self.header.eye_btn.set_theme(t)
-        # 齿轮图标
+        # 时钟开关
+        self.clock_btn.set_theme(t)
+        # 齿轮与导出/加载图标
         self.settings_btn.setIcon(QIcon(self._gear_pixmap()))
+        self.export_btn.setIcon(QIcon(self._arrow_tray_pixmap(up=True)))
+        self.import_btn.setIcon(QIcon(self._arrow_tray_pixmap(up=False)))
+        self.add_page_btn.setIcon(QIcon(self._plus_pixmap()))
+        # 翻页按钮与页码(含禁用态颜色)
+        self._refresh_pager()
         # chevron
         self._update_footer()
         # 任务项
@@ -1265,6 +1955,12 @@ class MainWindow(QWidget):
             btn.setVisible(True)
         self._inline_add_btn.setVisible(not locked)
         self.footer_bar.setVisible(not locked)
+        # 锁定只隐藏文件/设置操作按钮;时钟和翻页保留,锁定时也能看时间/翻页
+        self.import_btn.setVisible(not locked)
+        self.export_btn.setVisible(not locked)
+        self.settings_btn.setVisible(not locked)
+        self.add_page_btn.setVisible(not locked)
+        self._sync_friday_face()
         self.scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff if locked else Qt.ScrollBarAsNeeded,
         )
