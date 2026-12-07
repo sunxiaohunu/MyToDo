@@ -23,7 +23,7 @@ else:
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QFrame,
     QApplication, QMenu, QGraphicsOpacityEffect, QAbstractButton,
-    QFileDialog, QMessageBox, QSizePolicy, QLineEdit,
+    QFileDialog, QMessageBox, QSizePolicy,
 )
 from PySide6.QtCore import (
     Qt, QEvent, QSize, QPoint, QPointF, Signal, QRectF, QPropertyAnimation,
@@ -108,23 +108,6 @@ QLabel#clockLabel {{
     font-weight: 700;
     letter-spacing: 1px;
     font-family: "Segoe UI Variable";
-}}
-QLabel#pageTitle {{
-    background: transparent;
-    color: rgba({txt.red()}, {txt.green()}, {txt.blue()}, 170);
-    font-size: {t.font_size - 1}px;
-    font-weight: 700;
-    letter-spacing: 1px;
-    font-family: "{t.font_family}";
-}}
-QLineEdit#pageTitleEdit {{
-    background: rgba({hl.red()}, {hl.green()}, {hl.blue()}, 12);
-    border: none;
-    border-bottom: 1px solid rgba({acc.red()}, {acc.green()}, {acc.blue()}, 150);
-    color: {txt.name()};
-    font-size: {t.font_size - 1}px;
-    font-family: "{t.font_family}";
-    padding: 0px 0px 1px 0px;
 }}
 QPushButton {{ color: {txt.name()}; background: transparent; border: none; }}
 QPushButton#inlineAddBtn {{
@@ -485,146 +468,6 @@ class FridayFace(QWidget):
         p.end()
 
 
-class PageTitleLabel(QLabel):
-    """页标题显示:超长用省略号,悬停看全文,双击进入编辑。"""
-
-    double_clicked = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._full = ""
-        self.setObjectName("pageTitle")
-        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.setFixedHeight(20)
-        self.setCursor(QCursor(Qt.PointingHandCursor))
-
-    def set_full_text(self, text):
-        self._full = text or ""
-        self.setToolTip(self._full)
-        self.refresh_elide()
-
-    def refresh_elide(self):
-        if not self._full:
-            self.setText("")
-            return
-        fm = self.fontMetrics()
-        self.setText(fm.elidedText(self._full, Qt.ElideRight, max(0, self.width())))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.refresh_elide()
-
-    def mouseDoubleClickEvent(self, event):
-        self.double_clicked.emit()
-        event.accept()
-
-
-class _TitleEdit(QLineEdit):
-    """标题输入框:Esc 表示放弃本次修改。"""
-
-    cancelled = Signal()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape:
-            self.cancelled.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-
-TITLE_MAX_LEN = 60
-
-
-class PageTitleBar(QWidget):
-    """列表上方的页标题条:有标题才显示;双击或页菜单进入编辑。"""
-
-    title_committed = Signal(str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._title = ""
-        self._editing = False
-        self._locked = False
-        self._text_hidden = False
-
-        hl = QHBoxLayout(self)
-        hl.setContentsMargins(16, 0, 12, 4)
-        hl.setSpacing(0)
-
-        self.label = PageTitleLabel(self)
-        self.label.double_clicked.connect(self.begin_edit)
-        hl.addWidget(self.label, 1)
-
-        self.edit = _TitleEdit(self)
-        self.edit.setObjectName("pageTitleEdit")
-        self.edit.setMaxLength(TITLE_MAX_LEN)
-        self.edit.setPlaceholderText(t("page.title_placeholder"))
-        self.edit.setVisible(False)
-        self.edit.cancelled.connect(self._cancel_edit)
-        self.edit.editingFinished.connect(self._commit_edit)
-        hl.addWidget(self.edit, 1)
-
-        self.setVisible(False)
-
-    def title(self):
-        return self._title
-
-    def set_title(self, title):
-        if self._editing:
-            self._cancel_edit()
-        self._title = (title or "").strip()
-        self.label.set_full_text(self._title)
-        self._sync_visible()
-
-    def begin_edit(self):
-        """无标题时标题条是隐藏的,从页菜单进入也要能编辑。"""
-        if self._locked or self._text_hidden:
-            return
-        self._editing = True
-        self.edit.setText(self._title)
-        self.edit.setVisible(True)
-        self.label.setVisible(False)
-        self.setVisible(True)
-        self.edit.setFocus()
-        self.edit.selectAll()
-
-    def _commit_edit(self):
-        if not self._editing:
-            return
-        self._editing = False
-        self.edit.setVisible(False)
-        self.label.setVisible(True)
-        self.title_committed.emit(self.edit.text().strip())
-
-    def _cancel_edit(self):
-        if not self._editing:
-            return
-        self._editing = False
-        self.edit.setVisible(False)
-        self.label.setVisible(True)
-        self._sync_visible()
-
-    def set_locked(self, locked):
-        self._locked = locked
-        if locked:
-            self._cancel_edit()
-        self.label.setCursor(
-            QCursor(Qt.ArrowCursor if locked else Qt.PointingHandCursor))
-
-    def set_text_hidden(self, hidden):
-        self._text_hidden = hidden
-        if hidden:
-            self._cancel_edit()
-        self._sync_visible()
-
-    def reapply_theme(self):
-        self.label.refresh_elide()
-
-    def _sync_visible(self):
-        self.setVisible(bool(self._title) and not self._text_hidden)
-
-
 class PageLabel(QLabel):
     """页码标签(如 1/3):右键弹出删除本页菜单。"""
 
@@ -757,11 +600,6 @@ class MainWindow(QWidget):
         self.top_sep.setFrameShape(QFrame.NoFrame)
         self.top_sep.setFixedHeight(1)
         v.addWidget(self.top_sep)
-
-        # ---- 页标题条:有标题才显示(见 _refresh_page_title)----
-        self.page_title_bar = PageTitleBar(self.container)
-        self.page_title_bar.title_committed.connect(self._on_page_title_committed)
-        v.addWidget(self.page_title_bar)
 
         # ---- 任务列表(可滚动)----
         self.scroll = QScrollArea()
@@ -1050,7 +888,6 @@ class MainWindow(QWidget):
         self._sync_tree()
         self._update_empty_hint()
         self._refresh_pager()
-        self._refresh_page_title()
 
     def _add_item_widget(self, task, focus=True, animate=True, position=None):
         item = TaskItem(task)
@@ -1486,17 +1323,6 @@ class MainWindow(QWidget):
         color.setAlpha(70)
         return color
 
-    def _refresh_page_title(self):
-        self.page_title_bar.set_locked(self._locked)
-        self.page_title_bar.set_text_hidden(self._text_hidden)
-        self.page_title_bar.set_title(self.store.page_title())
-
-    def _on_page_title_committed(self, title):
-        if self._locked:
-            return
-        self.store.set_page_title(title)
-        self.page_title_bar.set_title(self.store.page_title())
-
     def _refresh_pager(self):
         index = self._page_number()
         total = self._page_total()
@@ -1531,15 +1357,11 @@ class MainWindow(QWidget):
     def _reload_page_fading(self):
         """换页后让新内容淡入,避免整块列表瞬间跳变成另一页。
 
-        先把列表(和页标题)压到全透明再重建,重建完从当前不透明度
-        补间到 1;连续点箭头时停掉上一段动画、复用新特效重来,
-        不会叠出多段淡入。
+        先把列表压到全透明再重建,重建完从当前不透明度补间到 1;
+        连续点箭头时停掉上一段动画、复用新特效重来,不会叠出多段淡入。
         """
         self._clear_page_fade()
-        self._refresh_page_title()
         targets = [self.list_widget]
-        if self.page_title_bar.isVisible():
-            targets.append(self.page_title_bar)
         group = QParallelAnimationGroup(self)
         for target in targets:
             effect = QGraphicsOpacityEffect(target)
@@ -1563,8 +1385,21 @@ class MainWindow(QWidget):
         page_id = self.store.pages[index]
         if page_id == self.store.current_page_id:
             return
+        self._drop_left_page_if_empty()
         self.store.set_current_page(page_id)
         self._reload_page_fading()
+
+    def _drop_left_page_if_empty(self):
+        """翻页离开空页时顺手删掉,免得空页越积越多。
+
+        目标页按 id 记录,删掉当前页后索引会前移,不能再用旧下标落位。
+        锁定态不自动改数据;始终至少保留一页。
+        """
+        if self._locked:
+            return
+        page_id = self.store.current_page_id
+        if len(self.store.pages) > 1 and self.store.page_is_empty(page_id):
+            self.store.remove_page(page_id)
 
     def add_page(self):
         if self._locked:
@@ -1576,14 +1411,10 @@ class MainWindow(QWidget):
         if self._locked:
             return
         menu = QMenu(self)
-        act_title = menu.addAction(t("page.title_menu"))
         act_delete = menu.addAction(t("page.delete_menu"))
         if len(self.store.pages) <= 1:
             act_delete.setEnabled(False)
-        chosen = menu.exec(global_pos)
-        if chosen is act_title:
-            self.page_title_bar.begin_edit()
-        elif chosen is act_delete:
+        if menu.exec(global_pos) is act_delete:
             self.delete_current_page()
 
     def delete_current_page(self):
@@ -1836,7 +1667,7 @@ class MainWindow(QWidget):
                 t("main.import_failed", err=exc),
             )
             return
-        pages, tasks, titles = markdown_pages(text)
+        pages, tasks = markdown_pages(text)
         if not tasks:
             QMessageBox.information(
                 self, t("main.import_dialog_title"), t("main.import_empty"),
@@ -1848,7 +1679,7 @@ class MainWindow(QWidget):
         )
         if answer != QMessageBox.Yes:
             return
-        self.store.replace_tasks(tasks, pages, titles)
+        self.store.replace_tasks(tasks, pages)
         self._reload_task_views()
 
     # ---- 设置 ----
@@ -1889,7 +1720,6 @@ class MainWindow(QWidget):
             self._add_item_widget(task, focus=False, animate=False)
         self._sync_tree()
         self._refresh_pager()
-        self._refresh_page_title()
 
     def _on_settings_changed(self):
         """设置变动立即预览，短时间内的连续磁盘写入合并保存。"""
@@ -1943,8 +1773,6 @@ class MainWindow(QWidget):
         self.add_page_btn.setIcon(QIcon(self._plus_pixmap()))
         # 翻页按钮与页码(含禁用态颜色)
         self._refresh_pager()
-        # 页标题字号随主题变化,重新省略一次
-        self.page_title_bar.reapply_theme()
         # 任务项
         for item in self._active_items.values():
             item.set_theme(t)
@@ -1967,7 +1795,6 @@ class MainWindow(QWidget):
         self.export_btn.setVisible(not locked)
         self.settings_btn.setVisible(not locked)
         self.add_page_btn.setVisible(not locked)
-        self.page_title_bar.set_locked(locked)
         self._sync_friday_face()
         self.scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff if locked else Qt.ScrollBarAsNeeded,
@@ -2035,7 +1862,6 @@ class MainWindow(QWidget):
         """全视图同步掩码:主列表与历史窗口。"""
         self._text_hidden = hidden
         self.header.eye_btn.set_hidden(hidden)
-        self.page_title_bar.set_text_hidden(hidden)
         for item in self._active_items.values():
             item.set_text_hidden(hidden)
         win = getattr(self, "_history_win", None)

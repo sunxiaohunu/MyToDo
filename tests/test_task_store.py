@@ -767,6 +767,24 @@ def test_delete_page_moves_tasks_to_history_and_switches(tmp_path):
     assert store.delete_page() is False              # 最后一页不能删
 
 
+def test_page_is_empty_counts_completed_but_not_deleted(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    page_one = store.current_page_id
+    store.add("甲")
+    store.add_page()
+    assert store.page_is_empty()                  # 新页还没有任务
+    done = store.add("乙")
+    store.complete(done.id)
+    assert not store.page_is_empty()              # 已完成仍算内容
+    store.delete(done.id)                         # 软删除进历史
+    assert store.page_is_empty()
+
+    assert store.remove_page() is True
+    assert store.pages == [page_one]
+    assert store.current_page_id == page_one
+    assert store.remove_page() is False           # 最后一页不能删
+
+
 def test_restore_after_page_deleted_lands_on_current_page(tmp_path):
     store = TaskStore(tmp_path / "tasks.json")
     page_one = store.current_page_id
@@ -797,7 +815,7 @@ def test_markdown_multipage_roundtrip_keeps_pages_and_empty_page(tmp_path):
     assert "## 第 2 页" in text
     assert "## 第 3 页" in text
 
-    pages, tasks, _ = markdown_pages(text)
+    pages, tasks = markdown_pages(text)
     imported = TaskStore(tmp_path / "imported.json")
     imported.replace_tasks(tasks, pages)
 
@@ -818,7 +836,7 @@ def test_markdown_heading_numbers_define_page_order():
         "## Page 2\n"
         "- [ ] 第二页任务\n"
     )
-    pages, tasks, _ = markdown_pages(text)
+    pages, tasks = markdown_pages(text)
     assert len(pages) == 3
     assert tasks[0].page_id == pages[0]
     assert tasks[1].page_id == pages[2]
@@ -828,7 +846,7 @@ def test_markdown_heading_numbers_define_page_order():
 def test_markdown_legacy_file_imports_into_single_page():
     from sticky_tasks.markdown_io import markdown_pages
 
-    pages, tasks, _ = markdown_pages("- [ ] 甲\n  - [ ] 乙\n")
+    pages, tasks = markdown_pages("- [ ] 甲\n  - [ ] 乙\n")
     assert len(pages) == 1
     assert all(task.page_id == pages[0] for task in tasks)
 
@@ -836,7 +854,7 @@ def test_markdown_legacy_file_imports_into_single_page():
 def test_markdown_indent_does_not_cross_page_boundary():
     from sticky_tasks.markdown_io import markdown_pages
 
-    pages, tasks, _ = markdown_pages("- [ ] 甲\n## 第 2 页\n  - [ ] 乙\n")
+    pages, tasks = markdown_pages("- [ ] 甲\n## 第 2 页\n  - [ ] 乙\n")
     assert tasks[1].page_id == pages[1]
     assert tasks[1].parent_id is None
 
@@ -882,87 +900,8 @@ def test_markdown_attention_marker_roundtrip(tmp_path):
     assert "- [!] 需要他人处理" in text
     assert "- [ ] 普通任务" in text
 
-    pages, tasks, _ = markdown_pages(text)
+    pages, tasks = markdown_pages(text)
     by_text = {task.text: task for task in tasks}
     assert by_text["需要他人处理"].attention is True
     assert by_text["需要他人处理"].completed is False
     assert by_text["普通任务"].attention is False
-
-
-# ---- 页标题 ----
-def test_page_title_set_clear_and_persist(tmp_path):
-    store = TaskStore(tmp_path / "tasks.json")
-    assert store.page_title() == ""
-
-    store.set_page_title("  周  计划 ")
-    assert store.page_title() == "周 计划"
-
-    reloaded = TaskStore(tmp_path / "tasks.json")
-    assert reloaded.page_title() == "周 计划"
-
-    reloaded.set_page_title("")
-    data = json.loads((tmp_path / "tasks.json").read_text(encoding="utf-8"))
-    assert data["page_titles"] == {}
-    assert reloaded.page_title() == ""
-
-
-def test_page_title_dropped_when_page_deleted(tmp_path):
-    store = TaskStore(tmp_path / "tasks.json")
-    first = store.current_page_id
-    store.set_page_title("旧页")
-    store.add_page()
-    store.set_page_title("新页")
-
-    assert store.delete_page(first) is True
-    assert first not in store.page_titles
-    assert store.page_title() == "新页"
-
-
-def test_orphan_and_empty_page_titles_ignored_on_load(tmp_path):
-    path = tmp_path / "tasks.json"
-    path.write_text(json.dumps({
-        "pages": ["p1"],
-        "page_titles": {"p1": " 甲 ", "ghost": "乙", "p2": "   "},
-        "tasks": [],
-    }), encoding="utf-8")
-
-    store = TaskStore(path)
-    assert store.page_title("p1") == "甲"
-    assert "ghost" not in store.page_titles
-    assert "p2" not in store.page_titles
-
-
-def test_markdown_roundtrip_keeps_page_titles(tmp_path):
-    from datetime import datetime
-
-    from sticky_tasks.markdown_io import export_markdown, markdown_pages
-
-    store = TaskStore(tmp_path / "tasks.json")
-    store.set_page_title("周计划")
-    store.add("甲")
-    store.add_page()
-    store.add("乙")                                  # 第二页没有标题
-
-    text = export_markdown(store, now=datetime(2026, 12, 3, 9, 5))
-    assert "## 第 1 页 · 周计划" in text
-    assert "\n## 第 2 页\n" in text
-
-    pages, tasks, titles = markdown_pages(text)
-    assert titles == {pages[0]: "周计划"}
-
-    imported = TaskStore(tmp_path / "imported.json")
-    imported.replace_tasks(tasks, pages, titles)
-    assert imported.page_title(imported.pages[0]) == "周计划"
-    assert imported.page_title(imported.pages[1]) == ""
-
-
-def test_markdown_page_title_separator_variants():
-    from sticky_tasks.markdown_io import markdown_pages
-
-    text = (
-        "## 第 1 页 · 买菜\n- [ ] 甲\n"
-        "## Page 2 - 工作\n- [ ] 乙\n"
-        "## 第 3 页\n- [ ] 丙\n"
-    )
-    pages, tasks, titles = markdown_pages(text)
-    assert titles == {pages[0]: "买菜", pages[1]: "工作"}

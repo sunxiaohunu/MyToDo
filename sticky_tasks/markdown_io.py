@@ -21,8 +21,7 @@
 层级用缩进表达(两个空格即可);复选框内的 x/X 表示已完成,
 ! 表示"未完成但需关注";加载时识别并还原对应状态。
 星标任务在复选框标记后带 "⭐ " 前缀,加载时识别并去掉。
-页标题按“第 N 页 / Page N”识别;后面用“·”等分隔符跟页标题,
-如 "## 第 1 页 · 周计划"。没有页标题的旧文件整体落到第 1 页。
+页标题按“第 N 页 / Page N”识别;没有页标题的旧文件整体落到第 1 页。
 """
 
 from __future__ import annotations
@@ -37,9 +36,7 @@ from .task_store import Task
 _CHECKBOX = re.compile(r"^([ \t]*)[-*]\s*\[([ xX!])\]\s*(.*)$")
 _STAR_PREFIX = "⭐ "
 _PAGE_HEADING = re.compile(
-    r"^#{1,6}\s*(?:第\s*(\d+)\s*页|page\s*(\d+))"
-    r"\s*(?:[-–—·:：]\s*(.+?))?\s*$",
-    re.IGNORECASE,
+    r"^#{1,6}\s*(?:第\s*(\d+)\s*页|page\s*(\d+))\s*$", re.IGNORECASE,
 )
 _WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -94,11 +91,7 @@ def export_markdown(store, now: datetime | None = None) -> str:
 
     lines = [f"# {t('md.title')}", "", f"{t('md.exported')}:{stamp}", ""]
     for index, page_id in enumerate(store.pages, start=1):
-        heading = f"## {t('md.page', n=index)}"
-        title = store.page_title(page_id)
-        if title:
-            heading = f"{heading} · {title}"
-        lines.append(heading)
+        lines.append(f"## {t('md.page', n=index)}")
         lines.append("")
         pending, done = _page_sections(store, page_id)
         if pending:
@@ -113,17 +106,15 @@ def export_markdown(store, now: datetime | None = None) -> str:
 
 
 def markdown_pages(text: str, now: datetime | None = None):
-    """解析 Markdown 为 (页 id 列表, 任务列表, 页标题字典)。
+    """解析 Markdown 为 (页 id 列表, 任务列表)。
 
     页标题按“第 N 页 / Page N”的顺序建立页(编号与页序一致,支持空页);
-    标题行后面跟的 "· 文字" 记为页标题,没有则不记。
     复选框行归属它上方最近的页标题,文件开头没有页标题时归入第 1 页。
     缩进的行挂到前面最近的顶层任务下(只支持两层,更深的缩进会被拉平)。
     """
     stamp = (now or datetime.now()).isoformat()
     pages: list[str] = []
     tasks: list[Task] = []
-    titles: dict[str, str] = {}
     current = 0
     last_top: Task | None = None
 
@@ -137,10 +128,7 @@ def markdown_pages(text: str, now: datetime | None = None):
         if heading:
             number = heading.group(1) or heading.group(2)
             current = max(0, int(number) - 1)
-            page_id = page_at(current)
-            title = (heading.group(3) or "").strip()
-            if title:
-                titles[page_id] = title
+            page_at(current)
             last_top = None
             continue
         m = _CHECKBOX.match(raw)
@@ -170,7 +158,7 @@ def markdown_pages(text: str, now: datetime | None = None):
 
     if not pages:
         pages.append(str(uuid.uuid4()))
-    return pages, tasks, titles
+    return pages, tasks
 
 
 def tasks_from_markdown(text: str, now: datetime | None = None) -> list[Task]:

@@ -2032,6 +2032,7 @@ def test_qe_keys_page_when_not_editing(app):
         w.show()
         app.processEvents()
         store.add_page()
+        store.add("第二页任务")
         w._reload_task_views()
         app.processEvents()
         assert w.page_label.text() == "2/2"
@@ -2193,7 +2194,9 @@ def test_page_switch_fades_in_new_content(app):
 def test_rapid_page_clicks_keep_single_fade_and_final_page(app):
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
+        store.add("第一页任务")
         store.add_page()
+        store.add("第二页任务")
         store.add_page()
         store.set_current_page(store.pages[0])
         w = MainWindow(store)
@@ -2211,6 +2214,68 @@ def test_rapid_page_clicks_keep_single_fade_and_final_page(app):
         w.close()
 
 
+def test_switch_page_drops_empty_page_with_title(app):
+    """翻页离开空页时自动删掉;页标题一并丢弃,至少保留一页。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("第一页任务")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        QTest.mouseClick(w.add_page_btn, Qt.LeftButton)
+        app.processEvents()
+        assert w.page_label.text() == "2/2"
+
+        QTest.mouseClick(w.prev_page_btn, Qt.LeftButton)
+        app.processEvents()
+        assert len(store.pages) == 1
+        assert w.page_label.text() == "1/1"
+        assert [i.task.text for i in w._active_items.values()] == ["第一页任务"]
+        w.close()
+
+
+def test_switch_page_keeps_page_with_completed_task(app):
+    """页里只剩已完成任务也算有内容,翻页不删页。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("第一页任务")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        QTest.mouseClick(w.add_page_btn, Qt.LeftButton)
+        app.processEvents()
+        task = store.add("第二页任务")
+        w._reload_task_views()
+        w.on_complete(task.id)
+        app.processEvents()
+
+        w.switch_page(-1)
+        app.processEvents()
+        assert len(store.pages) == 2
+        assert w.page_label.text() == "1/2"
+        w.close()
+
+
+def test_locked_page_switch_keeps_empty_page(app):
+    """锁定态翻页只切页,不自动删空页。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("第一页任务")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        QTest.mouseClick(w.add_page_btn, Qt.LeftButton)
+        app.processEvents()
+        w.set_locked(True)
+        app.processEvents()
+
+        QTest.mouseClick(w.prev_page_btn, Qt.LeftButton)
+        app.processEvents()
+        assert len(store.pages) == 2
+        assert w.page_label.text() == "1/2"
+        w.close()
+
+
 def test_lock_hides_add_page_but_keeps_pager_usable(app):
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
@@ -2219,6 +2284,7 @@ def test_lock_hides_add_page_but_keeps_pager_usable(app):
         app.processEvents()
         QTest.mouseClick(w.add_page_btn, Qt.LeftButton)
         app.processEvents()
+        store.add("第二页任务")      # 留住这一页,翻走时不被自动清理
         w.switch_page(-1)
 
         w.set_locked(True)
@@ -2266,129 +2332,3 @@ def test_dot_cycles_circle_check_attention(app, tmp_path):
     assert current.completed is False
     assert dot._attention is False
     w.close()
-
-
-# ---- 页标题 ----
-def test_page_title_hidden_until_set_and_follows_pages(app):
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        store.add("甲")
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-        assert not w.page_title_bar.isVisible()
-
-        w.page_title_bar.begin_edit()
-        app.processEvents()
-        assert w.page_title_bar.edit.isVisible()
-        w.page_title_bar.edit.setText("周计划")
-        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
-        app.processEvents()
-        assert store.page_title() == "周计划"
-        assert w.page_title_bar.isVisible()
-        assert w.page_title_bar.label.text() == "周计划"
-
-        # 新页没有标题 → 隐藏;返回第一页又显示
-        w.add_page()
-        app.processEvents()
-        assert not w.page_title_bar.isVisible()
-        w.switch_page(-1)
-        app.processEvents()
-        assert w.page_title_bar.isVisible()
-        assert w.page_title_bar.label.text() == "周计划"
-        w.close()
-
-
-def test_page_title_escape_cancels_and_clear_removes(app):
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-
-        w.page_title_bar.begin_edit()
-        w.page_title_bar.edit.setText("临时")
-        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Escape)
-        app.processEvents()
-        assert store.page_title() == ""
-        assert not w.page_title_bar.isVisible()
-
-        w.page_title_bar.begin_edit()
-        w.page_title_bar.edit.setText("标题")
-        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
-        app.processEvents()
-        assert store.page_title() == "标题"
-
-        # 清空提交 = 删除标题并隐藏
-        w.page_title_bar.begin_edit()
-        w.page_title_bar.edit.setText("")
-        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
-        app.processEvents()
-        assert store.page_title() == ""
-        assert not w.page_title_bar.isVisible()
-        w.close()
-
-
-def test_page_title_read_only_when_locked_and_hidden_in_privacy(app):
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        store.set_page_title("周计划")
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-        assert w.page_title_bar.isVisible()
-
-        w.set_locked(True)
-        w.page_title_bar.begin_edit()
-        assert not w.page_title_bar.edit.isVisible()
-        assert w.page_title_bar.isVisible()      # 锁定只禁编辑,展示保留
-
-        w.set_locked(False)
-        w.set_text_hidden(True)
-        assert not w.page_title_bar.isVisible()  # 隐私模式不泄露标题
-
-        w.set_text_hidden(False)
-        assert w.page_title_bar.isVisible()
-        w.close()
-
-
-def test_page_menu_offers_title_action(app, monkeypatch):
-    from sticky_tasks import main_window as mw
-
-    captured = {}
-
-    class FakeAction:
-        def __init__(self, text):
-            self.text = text
-
-        def setEnabled(self, enabled):
-            pass
-
-    class FakeMenu:
-        def __init__(self, parent=None):
-            self._actions = []
-
-        def addAction(self, text, slot=None):
-            action = FakeAction(text)
-            self._actions.append(action)
-            return action
-
-        def exec(self, *args):
-            captured["actions"] = [a.text for a in self._actions]
-            return self._actions[0]             # 选第一项:设置标题
-
-    monkeypatch.setattr(mw, "QMenu", FakeMenu)
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        w = MainWindow(TaskStore(root / "tasks.json"),
-                       settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-        w._show_page_menu(QPoint(0, 0))
-        app.processEvents()
-
-    assert captured["actions"][0] == "设置本页标题…"
-    assert w.page_title_bar.edit.isVisible()
