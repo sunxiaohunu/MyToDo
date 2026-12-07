@@ -23,7 +23,7 @@ else:
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QFrame,
     QApplication, QMenu, QGraphicsOpacityEffect, QAbstractButton,
-    QFileDialog, QMessageBox, QSizePolicy,
+    QFileDialog, QMessageBox, QSizePolicy, QLineEdit,
 )
 from PySide6.QtCore import (
     Qt, QEvent, QSize, QPoint, QPointF, Signal, QRectF, QPropertyAnimation,
@@ -39,7 +39,6 @@ from . import APP_NAME
 from .i18n import t, get_language
 from .task_store import TaskStore
 from .task_item import TaskItem
-from .completed_panel import CompletedPanel
 from .app_paths import SETTINGS_FILE
 from .app_settings import AppSettings, Theme
 from .settings_dialog import SettingsWindow
@@ -110,6 +109,23 @@ QLabel#clockLabel {{
     letter-spacing: 1px;
     font-family: "Segoe UI Variable";
 }}
+QLabel#pageTitle {{
+    background: transparent;
+    color: rgba({txt.red()}, {txt.green()}, {txt.blue()}, 170);
+    font-size: {t.font_size - 1}px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    font-family: "{t.font_family}";
+}}
+QLineEdit#pageTitleEdit {{
+    background: rgba({hl.red()}, {hl.green()}, {hl.blue()}, 12);
+    border: none;
+    border-bottom: 1px solid rgba({acc.red()}, {acc.green()}, {acc.blue()}, 150);
+    color: {txt.name()};
+    font-size: {t.font_size - 1}px;
+    font-family: "{t.font_family}";
+    padding: 0px 0px 1px 0px;
+}}
 QPushButton {{ color: {txt.name()}; background: transparent; border: none; }}
 QPushButton#inlineAddBtn {{
     color: rgba({ico.red()}, {ico.green()}, {ico.blue()}, 215);
@@ -125,17 +141,6 @@ QPushButton#inlineAddBtn:hover {{
     color: {acc.name()};
     background: rgba({hl.red()}, {hl.green()}, {hl.blue()}, {hl.alpha()});
 }}
-QPushButton#footerBtn {{
-    color: {t.fixed_footer_color.name()};
-    font-family: "Microsoft YaHei UI";
-    text-align: left;
-    border: none;
-    padding: 9px 0 10px 14px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 1px;
-}}
-QPushButton#footerBtn:hover {{ color: #d0d0d8; }}
 QPushButton#settingsBtn {{
     background: transparent;
     border: none;
@@ -144,10 +149,6 @@ QPushButton#settingsBtn {{
 }}
 QPushButton#settingsBtn:hover {{
     background: rgba({hl.red()}, {hl.green()}, {hl.blue()}, {hl.alpha() + 4});
-}}
-QFrame#footerBar {{
-    border-top: 1px solid rgba({sep.red()}, {sep.green()}, {sep.blue()}, {sep.alpha()});
-    background: transparent;
 }}
 QFrame#cornerBar {{ background: transparent; border: none; }}
 QScrollArea#listScroll {{ border: none; background: transparent; }}
@@ -179,7 +180,6 @@ CORNER = 14         # 角 resize 检测范围(缩小避免与右下角设置按�
 # 底部栏固定有 时钟 + 翻页组 + 导入/导出/设置 共 8 个图标位,
 # 窄于此宽度时布局会互相叠压,所以最小宽度跟着这排按钮走。
 MIN_W, MIN_H = 300, 200
-PANEL_H = 160       # 已完成面板展开时向下扩展的高度
 
 
 def _on_segment(a: QPointF, b: QPointF, dist: float) -> QPointF:
@@ -485,6 +485,146 @@ class FridayFace(QWidget):
         p.end()
 
 
+class PageTitleLabel(QLabel):
+    """页标题显示:超长用省略号,悬停看全文,双击进入编辑。"""
+
+    double_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setObjectName("pageTitle")
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setFixedHeight(20)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+
+    def set_full_text(self, text):
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self.refresh_elide()
+
+    def refresh_elide(self):
+        if not self._full:
+            self.setText("")
+            return
+        fm = self.fontMetrics()
+        self.setText(fm.elidedText(self._full, Qt.ElideRight, max(0, self.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.refresh_elide()
+
+    def mouseDoubleClickEvent(self, event):
+        self.double_clicked.emit()
+        event.accept()
+
+
+class _TitleEdit(QLineEdit):
+    """标题输入框:Esc 表示放弃本次修改。"""
+
+    cancelled = Signal()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+TITLE_MAX_LEN = 60
+
+
+class PageTitleBar(QWidget):
+    """列表上方的页标题条:有标题才显示;双击或页菜单进入编辑。"""
+
+    title_committed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._title = ""
+        self._editing = False
+        self._locked = False
+        self._text_hidden = False
+
+        hl = QHBoxLayout(self)
+        hl.setContentsMargins(16, 0, 12, 4)
+        hl.setSpacing(0)
+
+        self.label = PageTitleLabel(self)
+        self.label.double_clicked.connect(self.begin_edit)
+        hl.addWidget(self.label, 1)
+
+        self.edit = _TitleEdit(self)
+        self.edit.setObjectName("pageTitleEdit")
+        self.edit.setMaxLength(TITLE_MAX_LEN)
+        self.edit.setPlaceholderText(t("page.title_placeholder"))
+        self.edit.setVisible(False)
+        self.edit.cancelled.connect(self._cancel_edit)
+        self.edit.editingFinished.connect(self._commit_edit)
+        hl.addWidget(self.edit, 1)
+
+        self.setVisible(False)
+
+    def title(self):
+        return self._title
+
+    def set_title(self, title):
+        if self._editing:
+            self._cancel_edit()
+        self._title = (title or "").strip()
+        self.label.set_full_text(self._title)
+        self._sync_visible()
+
+    def begin_edit(self):
+        """无标题时标题条是隐藏的,从页菜单进入也要能编辑。"""
+        if self._locked or self._text_hidden:
+            return
+        self._editing = True
+        self.edit.setText(self._title)
+        self.edit.setVisible(True)
+        self.label.setVisible(False)
+        self.setVisible(True)
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def _commit_edit(self):
+        if not self._editing:
+            return
+        self._editing = False
+        self.edit.setVisible(False)
+        self.label.setVisible(True)
+        self.title_committed.emit(self.edit.text().strip())
+
+    def _cancel_edit(self):
+        if not self._editing:
+            return
+        self._editing = False
+        self.edit.setVisible(False)
+        self.label.setVisible(True)
+        self._sync_visible()
+
+    def set_locked(self, locked):
+        self._locked = locked
+        if locked:
+            self._cancel_edit()
+        self.label.setCursor(
+            QCursor(Qt.ArrowCursor if locked else Qt.PointingHandCursor))
+
+    def set_text_hidden(self, hidden):
+        self._text_hidden = hidden
+        if hidden:
+            self._cancel_edit()
+        self._sync_visible()
+
+    def reapply_theme(self):
+        self.label.refresh_elide()
+
+    def _sync_visible(self):
+        self.setVisible(bool(self._title) and not self._text_hidden)
+
+
 class PageLabel(QLabel):
     """页码标签(如 1/3):右键弹出删除本页菜单。"""
 
@@ -552,10 +692,6 @@ class MainWindow(QWidget):
         self._locked = False
         self._always_on_top = self.settings.always_on_top  # 置顶态,showEvent 里原生应用
         self._text_hidden = False  # 隐私模式(不持久化,启动默认显示)
-        self._completed_expanded = False
-        self._collapsed_h = None  # 已完成面板折叠时窗口高度
-        self._expanded_panel_h = 0
-        self._panel_lift = 0
         self._resize_dir = None
         self._resize_start_geo = None
         self._resize_origin = None
@@ -573,7 +709,6 @@ class MainWindow(QWidget):
         self._reorder_anims = {}  # task_id -> QPropertyAnimation(换位滑动)
         self._page_fade_group = None    # 翻页淡入动画组
         self._page_fade_targets = []    # 挂着临时透明特效的控件
-        self._last_inline_completed = not self.settings.completed_in_panel
         self._fade_pixmap = None   # 边缘羽化缓存,避免每次重绘都画 14 层矢量图形
         self._fade_key = None
         self._task_drag_scroll_timer = QTimer(self)
@@ -623,6 +758,11 @@ class MainWindow(QWidget):
         self.top_sep.setFixedHeight(1)
         v.addWidget(self.top_sep)
 
+        # ---- 页标题条:有标题才显示(见 _refresh_page_title)----
+        self.page_title_bar = PageTitleBar(self.container)
+        self.page_title_bar.title_committed.connect(self._on_page_title_committed)
+        v.addWidget(self.page_title_bar)
+
         # ---- 任务列表(可滚动)----
         self.scroll = QScrollArea()
         self.scroll.setObjectName("listScroll")
@@ -654,32 +794,6 @@ class MainWindow(QWidget):
         self.list_layout.addStretch()  # 末尾占位,任务顶对齐
         self.scroll.setWidget(self.list_widget)
         v.addWidget(self.scroll, 1)
-
-        # ---- 底部:已完成按钮(独占一行,面板展开时跟随在面板上方)----
-        self.footer_bar = QFrame()
-        self.footer_bar.setObjectName("footerBar")
-        footer_layout = QHBoxLayout(self.footer_bar)
-        footer_layout.setContentsMargins(0, 0, 6, 0)
-        footer_layout.setSpacing(0)
-
-        self.footer_btn = QPushButton(t("main.completed_count", n=0))
-        self.footer_btn.setObjectName("footerBtn")
-        self.footer_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        self.footer_btn.setFocusPolicy(Qt.NoFocus)
-        self.footer_btn.setIconSize(QSize(14, 14))
-        self.footer_btn.setIcon(QIcon(self._chevron_pixmap("right")))
-        self.footer_btn.clicked.connect(self.toggle_completed)
-        footer_layout.addWidget(self.footer_btn, 1)
-
-        v.addWidget(self.footer_bar)
-
-        # ---- 已完成面板(在 footer 下方,默认隐藏)----
-        self.completed_panel = CompletedPanel()
-        self.completed_panel.set_theme(self.theme)
-        self.completed_panel.restored.connect(self.on_restore)
-        self.completed_panel.deleted.connect(self.on_delete)
-        self.completed_panel.setVisible(False)
-        v.addWidget(self.completed_panel)
 
         # ---- 底部栏:左侧时钟,右侧 加载/导出/设置,始终贴着窗口下缘 ----
         self.corner_bar = QFrame()
@@ -820,21 +934,11 @@ class MainWindow(QWidget):
         if obj is getattr(self, "clock_area", None) and et == QEvent.Resize:
             self.clock_label._fit_avail(self._clock_avail_width())
             return False
-        # footer 图标颜色随主题:hover 提亮
-        if obj is self.footer_btn and not self._locked:
-            if et == QEvent.Enter:
-                self.footer_btn.setIcon(
-                    QIcon(self._chevron_pixmap(self._chevron_dir(), color=self.theme.icon_hover_color)))
-                return False
-            elif et == QEvent.Leave:
-                self.footer_btn.setIcon(
-                    QIcon(self._chevron_pixmap(self._chevron_dir(), color=self.theme.icon_color)))
-                return False
         if et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             pos = self.mapFromGlobal(event.globalPosition().toPoint())
             direction = self._edge(pos)
             if direction is not None:
-                # 角落区域与 footer 按钮重叠时,优先让按钮处理点击;
+                # 角落区域与底部操作按钮重叠时,优先让按钮处理点击;
                 # 边(非角)仍照常启动缩放。
                 corners = ("topleft", "topright", "bottomleft", "bottomright")
                 if isinstance(obj, QAbstractButton) and direction in corners:
@@ -930,10 +1034,6 @@ class MainWindow(QWidget):
         """无活跃任务时显示引导提示。"""
         self._empty_hint.setVisible(not self._active_items)
 
-    def _completed_inline(self):
-        """已完成任务是否留在主列表(用绿勾标识),而不是移入底部面板。"""
-        return not self.settings.completed_in_panel
-
     def load_tasks(self):
         # 清理上次退出时残留的空任务(新建后未输入即退出所致);
         # 带子项的空任务可能是没写名字的分组,不能连带子项一起清掉
@@ -944,14 +1044,13 @@ class MainWindow(QWidget):
         if empty_ids:
             self.store.permanent_delete(empty_ids)
         for t in self.store.ordered_active(
-            self._completed_inline(), self.store.current_page_id,
+            True, self.store.current_page_id,
         ):
             self._add_item_widget(t, focus=False, animate=False)
         self._sync_tree()
-        self._refresh_completed_panel()
-        self._update_footer()
         self._update_empty_hint()
         self._refresh_pager()
+        self._refresh_page_title()
 
     def _add_item_widget(self, task, focus=True, animate=True, position=None):
         item = TaskItem(task)
@@ -986,7 +1085,7 @@ class MainWindow(QWidget):
         列表布局里始终保留全部展示行(折叠的子项只是隐藏,不是移除),
         这样布局索引与树序一一对应,拖拽和缩进都不用做索引换算。
         """
-        inline = self._completed_inline()
+        inline = True
         tasks = self.store.ordered_active(inline, self.store.current_page_id)
         ids = {task.id for task in tasks}
         layout_dirty = False
@@ -1029,6 +1128,7 @@ class MainWindow(QWidget):
                 layout_dirty = True
             item.setVisible(visible)
             item.set_completed(task.completed)
+            item.set_attention(task.attention)
         if layout_dirty:
             self.list_layout.activate()
         self._update_empty_hint()
@@ -1056,12 +1156,19 @@ class MainWindow(QWidget):
         self._sync_tree()
 
     def on_complete(self, task_id):
+        """圆点点击轮换:圆圈 → 对号 → 关注(小旗) → 圆圈。"""
         task = self.store.get(task_id)
         if task is None:
             return
         if task.completed:
-            # 内联完成模式下再点绿勾 = 撤销完成(而不是重复完成)
-            self.on_restore(task_id)
+            # 已完成 → 关注:从完成里拿回列表,但不算完成
+            self.store.restore(task_id, keep_position=True)
+            self.store.set_attention(task_id, True)
+            self._sync_tree()
+            return
+        if task.attention:
+            self.store.set_attention(task_id, False)
+            self._sync_tree()
             return
         children = self.store.active_children(task_id)
         if task.text.strip() == "" and not children:
@@ -1070,16 +1177,10 @@ class MainWindow(QWidget):
             return
         self.store.complete(task_id)
         self._sync_tree()
-        self._refresh_completed_panel()
-        self._sync_expanded_panel_height()
-        self._update_footer()
 
     def on_restore(self, task_id):
-        self.store.restore(task_id, keep_position=self._completed_inline())
-        self._refresh_completed_panel()
-        self._sync_expanded_panel_height()
+        self.store.restore(task_id, keep_position=True)
         self._sync_tree()
-        self._update_footer()
 
     def on_text_changed(self, task_id, text):
         self.store.update_text(task_id, text)
@@ -1109,7 +1210,7 @@ class MainWindow(QWidget):
     def on_toggle_collapse(self, task_id):
         if self._locked:
             return
-        if self.store.toggle_collapse(task_id, self._completed_inline()) is None:
+        if self.store.toggle_collapse(task_id, True) is None:
             return
         self._sync_tree()
 
@@ -1322,7 +1423,7 @@ class MainWindow(QWidget):
         if self._task_drag_order_changed:
             rows = [(item.task.id, item.level) for item in self._ordered_task_items()]
             self.store.apply_tree_layout(
-                rows, self._completed_inline(),
+                rows, True,
                 page_id=self.store.current_page_id,
             )
         self._dragged_task_id = None
@@ -1348,67 +1449,6 @@ class MainWindow(QWidget):
         if not deleted or deleted[0] is None:
             return
         self._sync_tree()
-        # 已完成任务删除后也要刷新面板
-        self._refresh_completed_panel()
-        self._sync_expanded_panel_height()
-        self._update_footer()
-
-    # ---- 已完成面板展开/折叠(向下扩展窗口高度,不挤压任务列表)----
-    def toggle_completed(self):
-        # 内联模式没有面板可展开;但设置切到内联时仍需允许收起已展开的面板
-        if self._completed_inline() and not self._completed_expanded:
-            return
-        if not self._completed_expanded:
-            self._collapsed_h = self.height()
-            self._completed_expanded = True
-            self.completed_panel.setVisible(True)
-            self.completed_panel.materialize()
-            self._expanded_panel_h = min(PANEL_H, self.completed_panel.content_height())
-            self.completed_panel.setFixedHeight(self._expanded_panel_h)
-            self.resize(self.width(), self._collapsed_h + self._expanded_panel_h)
-            self._keep_expanded_panel_on_screen()
-        else:
-            self._completed_expanded = False
-            self.completed_panel.setVisible(False)
-            # 用户可能在展开状态下调整过高度，应保留这次调整。
-            self._collapsed_h = max(MIN_H, self.height() - self._expanded_panel_h)
-            self.resize(self.width(), self._collapsed_h)
-            if self._panel_lift:
-                self.move(self.x(), self.y() + self._panel_lift)
-            self._panel_lift = 0
-            self.completed_panel.setMinimumHeight(0)
-            self.completed_panel.setMaximumHeight(PANEL_H)
-        self._update_footer()
-
-    def _sync_expanded_panel_height(self):
-        if not self._completed_expanded:
-            return
-        old_height = self._expanded_panel_h
-        self._expanded_panel_h = min(PANEL_H, self.completed_panel.content_height())
-        self.completed_panel.setFixedHeight(self._expanded_panel_h)
-        self.resize(
-            self.width(),
-            max(MIN_H, self.height() + self._expanded_panel_h - old_height),
-        )
-        if self._expanded_panel_h < old_height and self._panel_lift:
-            drop = min(self._panel_lift, old_height - self._expanded_panel_h)
-            self.move(self.x(), self.y() + drop)
-            self._panel_lift -= drop
-        self._keep_expanded_panel_on_screen()
-
-    def _keep_expanded_panel_on_screen(self):
-        screen = (
-            QApplication.screenAt(self.frameGeometry().center())
-            or QApplication.primaryScreen()
-        )
-        if screen is None:
-            return
-        available = screen.availableGeometry()
-        overflow = max(0, self.frameGeometry().bottom() - available.bottom())
-        if overflow:
-            lift = min(overflow, max(0, self.y() - available.top()))
-            self.move(self.x(), self.y() - lift)
-            self._panel_lift += lift
 
     def _restore_window_geometry(self):
         width = self.settings.window_width or 320
@@ -1446,6 +1486,17 @@ class MainWindow(QWidget):
         color.setAlpha(70)
         return color
 
+    def _refresh_page_title(self):
+        self.page_title_bar.set_locked(self._locked)
+        self.page_title_bar.set_text_hidden(self._text_hidden)
+        self.page_title_bar.set_title(self.store.page_title())
+
+    def _on_page_title_committed(self, title):
+        if self._locked:
+            return
+        self.store.set_page_title(title)
+        self.page_title_bar.set_title(self.store.page_title())
+
     def _refresh_pager(self):
         index = self._page_number()
         total = self._page_total()
@@ -1468,18 +1519,6 @@ class MainWindow(QWidget):
         self.next_page_btn.setIcon(QIcon(self._chevron_pixmap(
             "right", color=None if has_next else self._muted_icon_color())))
 
-    def _page_completed_entries(self):
-        return self.store.completed_entries(self.store.current_page_id)
-
-    def _refresh_completed_panel(self):
-        """折叠时不建面板行控件(展开再补建),省掉完成/恢复操作的整面板重建。"""
-        if self._completed_inline():
-            self.completed_panel.set_tasks([])
-        elif self._completed_expanded:
-            self.completed_panel.set_tasks(self._page_completed_entries())
-        else:
-            self.completed_panel.set_pending(self._page_completed_entries())
-
     def _clear_page_fade(self):
         if self._page_fade_group is not None:
             self._page_fade_group.stop()
@@ -1492,14 +1531,15 @@ class MainWindow(QWidget):
     def _reload_page_fading(self):
         """换页后让新内容淡入,避免整块列表瞬间跳变成另一页。
 
-        先把列表(和展开中的已完成面板)压到全透明再重建,重建完
-        从当前不透明度补间到 1;连续点箭头时停掉上一段动画、复用
-        新特效重来,不会叠出多段淡入。
+        先把列表(和页标题)压到全透明再重建,重建完从当前不透明度
+        补间到 1;连续点箭头时停掉上一段动画、复用新特效重来,
+        不会叠出多段淡入。
         """
         self._clear_page_fade()
+        self._refresh_page_title()
         targets = [self.list_widget]
-        if self.completed_panel.isVisible():
-            targets.append(self.completed_panel)
+        if self.page_title_bar.isVisible():
+            targets.append(self.page_title_bar)
         group = QParallelAnimationGroup(self)
         for target in targets:
             effect = QGraphicsOpacityEffect(target)
@@ -1536,10 +1576,14 @@ class MainWindow(QWidget):
         if self._locked:
             return
         menu = QMenu(self)
+        act_title = menu.addAction(t("page.title_menu"))
         act_delete = menu.addAction(t("page.delete_menu"))
         if len(self.store.pages) <= 1:
             act_delete.setEnabled(False)
-        if menu.exec(global_pos) is act_delete:
+        chosen = menu.exec(global_pos)
+        if chosen is act_title:
+            self.page_title_bar.begin_edit()
+        elif chosen is act_delete:
             self.delete_current_page()
 
     def delete_current_page(self):
@@ -1555,20 +1599,6 @@ class MainWindow(QWidget):
             return
         if self.store.delete_page():
             self._reload_page_fading()
-
-    def _footer_text(self):
-        n = len(self.store.completed_tasks(self.store.current_page_id))
-        return t("main.completed_count", n=n)
-
-    def _update_footer(self):
-        self.footer_btn.setText(self._footer_text())
-        # chevron 图标:折叠朝右 >,展开朝下 v;颜色与 footer 字体一致
-        self.footer_btn.setIcon(QIcon(self._chevron_pixmap(self._chevron_dir())))
-        # 完成项留在主列表时,底部没有可展开的"已完成"面板
-        self.footer_btn.setVisible(not self._completed_inline())
-
-    def _chevron_dir(self):
-        return "down" if self._completed_expanded else "right"
 
     # ---- 标题栏时钟 ----
     def _clock_variants(self):
@@ -1806,7 +1836,7 @@ class MainWindow(QWidget):
                 t("main.import_failed", err=exc),
             )
             return
-        pages, tasks = markdown_pages(text)
+        pages, tasks, titles = markdown_pages(text)
         if not tasks:
             QMessageBox.information(
                 self, t("main.import_dialog_title"), t("main.import_empty"),
@@ -1818,7 +1848,7 @@ class MainWindow(QWidget):
         )
         if answer != QMessageBox.Yes:
             return
-        self.store.replace_tasks(tasks, pages)
+        self.store.replace_tasks(tasks, pages, titles)
         self._reload_task_views()
 
     # ---- 设置 ----
@@ -1854,45 +1884,25 @@ class MainWindow(QWidget):
             item.deleteLater()
         self._active_items.clear()
         for task in self.store.ordered_active(
-            self._completed_inline(), self.store.current_page_id,
+            True, self.store.current_page_id,
         ):
             self._add_item_widget(task, focus=False, animate=False)
         self._sync_tree()
-        self._refresh_completed_panel()
-        self._sync_expanded_panel_height()
-        self._update_footer()
         self._refresh_pager()
+        self._refresh_page_title()
 
     def _on_settings_changed(self):
         """设置变动立即预览，短时间内的连续磁盘写入合并保存。"""
         self.apply_theme()
-        self._sync_completed_mode()
         self._settings_dirty = True
         self._settings_save_timer.start()
 
-    def _sync_completed_mode(self):
-        """完成项"移入面板 / 留在列表"模式切换后重建列表与底部按钮。"""
-        inline = self._completed_inline()
-        if inline == self._last_inline_completed:
-            return
-        self._last_inline_completed = inline
-        if inline and self._completed_expanded:
-            self.toggle_completed()
-        self._refresh_completed_panel()
-        self._sync_tree()
-        self._update_footer()
-
     def _snapshot_geometry(self):
-        """把当前窗口位置/大小写入 settings(展开态折算回折叠态)。"""
-        saved_height = self.height()
-        saved_y = self.y()
-        if self._completed_expanded:
-            saved_height = max(MIN_H, saved_height - self._expanded_panel_h)
-            saved_y += self._panel_lift
+        """把当前窗口位置/大小写入 settings。"""
         self.settings.window_x = self.x()
-        self.settings.window_y = saved_y
+        self.settings.window_y = self.y()
         self.settings.window_width = self.width()
-        self.settings.window_height = saved_height
+        self.settings.window_height = self.height()
 
     def _flush_settings_save(self):
         if not self._settings_dirty:
@@ -1933,13 +1943,11 @@ class MainWindow(QWidget):
         self.add_page_btn.setIcon(QIcon(self._plus_pixmap()))
         # 翻页按钮与页码(含禁用态颜色)
         self._refresh_pager()
-        # chevron
-        self._update_footer()
+        # 页标题字号随主题变化,重新省略一次
+        self.page_title_bar.reapply_theme()
         # 任务项
         for item in self._active_items.values():
             item.set_theme(t)
-        # 已完成面板
-        self.completed_panel.set_theme(t)
         # 主题变了,羽化缓存失效
         self._fade_pixmap = None
         self._fade_key = None
@@ -1954,18 +1962,16 @@ class MainWindow(QWidget):
         for btn in self._header_icon_btns():
             btn.setVisible(True)
         self._inline_add_btn.setVisible(not locked)
-        self.footer_bar.setVisible(not locked)
         # 锁定只隐藏文件/设置操作按钮;时钟和翻页保留,锁定时也能看时间/翻页
         self.import_btn.setVisible(not locked)
         self.export_btn.setVisible(not locked)
         self.settings_btn.setVisible(not locked)
         self.add_page_btn.setVisible(not locked)
+        self.page_title_bar.set_locked(locked)
         self._sync_friday_face()
         self.scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarAlwaysOff if locked else Qt.ScrollBarAsNeeded,
         )
-        if locked and self._completed_expanded:
-            self.toggle_completed()  # 锁定时收起已完成面板
         for item in list(self._active_items.values()):
             item.set_locked(locked)
 
@@ -2026,12 +2032,12 @@ class MainWindow(QWidget):
 
     # ---- 隐藏任务文本(隐私模式) ----
     def set_text_hidden(self, hidden):
-        """全视图同步掩码:主列表、已完成面板、历史窗口。"""
+        """全视图同步掩码:主列表与历史窗口。"""
         self._text_hidden = hidden
         self.header.eye_btn.set_hidden(hidden)
+        self.page_title_bar.set_text_hidden(hidden)
         for item in self._active_items.values():
             item.set_text_hidden(hidden)
-        self.completed_panel.set_text_hidden(hidden)
         win = getattr(self, "_history_win", None)
         if win is not None:
             win.set_text_hidden(hidden)

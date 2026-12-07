@@ -31,7 +31,7 @@ class Task:
     def __init__(
         self, id, text, completed=False, created_at=None, completed_at=None,
         deleted=False, deleted_at=None, parent_id=None, collapsed=False,
-        page_id=None, starred=False,
+        page_id=None, starred=False, attention=False,
     ):
         self.id = id
         self.text = text
@@ -44,6 +44,7 @@ class Task:
         self.collapsed = bool(collapsed)     # 是否折叠子项(仅对父项有意义)
         self.page_id = page_id or ""         # 所属页 id;空 = 加载时归入第一页
         self.starred = bool(starred)         # 星标(重要标记)
+        self.attention = bool(attention)     # 关注标记:未完成但要留意
 
     def to_dict(self):
         return {
@@ -58,6 +59,7 @@ class Task:
             "collapsed": self.collapsed,
             "page_id": self.page_id,
             "starred": self.starred,
+            "attention": self.attention,
         }
 
     @classmethod
@@ -74,6 +76,7 @@ class Task:
             collapsed=d.get("collapsed", False),
             page_id=d.get("page_id") or "",
             starred=d.get("starred", False),
+            attention=d.get("attention", False),
         )
 
     @property
@@ -89,6 +92,7 @@ class TaskStore:
         self.path = Path(path)
         self.tasks = []
         self.pages = []          # 页 id 顺序;至少一页
+        self.page_titles = {}    # 页 id -> 标题;空标题不存键
         self.current_page = None # 当前页 id;UI 切页时更新并持久化
         self.load_warning = None
         self.corrupt_backup_path = None
@@ -98,6 +102,7 @@ class TaskStore:
     def load(self):
         self.tasks = []
         self.pages = []
+        self.page_titles = {}
         self.current_page = None
         self.load_warning = None
         self.corrupt_backup_path = None
@@ -131,6 +136,14 @@ class TaskStore:
         raw_pages = data.get("pages")
         if isinstance(raw_pages, list):
             self.pages = [p for p in raw_pages if isinstance(p, str) and p]
+        raw_titles = data.get("page_titles")
+        if isinstance(raw_titles, dict):
+            self.page_titles = {
+                page_id: " ".join(title.split())
+                for page_id, title in raw_titles.items()
+                if isinstance(page_id, str) and isinstance(title, str)
+                and title.strip()
+            }
         if isinstance(data.get("current_page"), str):
             self.current_page = data["current_page"]
         self._load_tasks(raw_tasks)
@@ -150,6 +163,7 @@ class TaskStore:
             json.dumps(
                 {
                     "pages": self.pages,
+                    "page_titles": self.page_titles,
                     "current_page": self.current_page,
                     "tasks": [t.to_dict() for t in self.tasks],
                 },
@@ -170,6 +184,11 @@ class TaskStore:
         for task in lost:
             task.page_id = unique[0]
         self.pages = unique
+        self.page_titles = {
+            page_id: title
+            for page_id, title in self.page_titles.items()
+            if page_id in unique and title
+        }
         if self.current_page not in self.pages:
             self.current_page = self.pages[0]
 
@@ -223,20 +242,6 @@ class TaskStore:
             reverse=True,
         )
 
-    def completed_entries(self, page_id=None):
-        """已完成面板的数据源:[(task, 上级任务名, 是否要连带恢复上级)]。
-
-        每条已完成任务各占一行(子项也单独列出来,点了就恢复它);
-        但上级如果也在历史里,恢复时会先把上级带回来,子项才有位置可待。
-        """
-        entries = []
-        for task in self.completed_tasks(page_id):
-            parent = self.get(task.parent_id) if task.parent_id else None
-            parent_text = (parent.text or "(空任务)") if parent is not None else ""
-            with_parent = parent is not None and not self._is_active(parent)
-            entries.append((task, parent_text, with_parent))
-        return entries
-
     def history_tasks(self):
         """返回已完成或已删除任务，最近发生变更的排在前面。"""
         tasks = [t for t in self.tasks if t.completed or t.deleted]
@@ -263,6 +268,22 @@ class TaskStore:
             self.current_page = page_id
             self.save()
 
+    def page_title(self, page_id=None):
+        """取某页的标题;没有标题返回空串。"""
+        return self.page_titles.get(page_id or self.current_page_id, "")
+
+    def set_page_title(self, title, page_id=None):
+        """设置页标题;空串表示清除(键一并删掉,文件里不留空项)。"""
+        page_id = page_id or self.current_page_id
+        title = " ".join((title or "").split())
+        if self.page_titles.get(page_id, "") == title:
+            return
+        if title:
+            self.page_titles[page_id] = title
+        else:
+            self.page_titles.pop(page_id, None)
+        self.save()
+
     def add_page(self):
         """在末尾新建一页并切过去,返回新页 id。"""
         page_id = str(uuid.uuid4())
@@ -287,6 +308,7 @@ class TaskStore:
             task.deleted = True
             task.deleted_at = stamp
         del self.pages[index]
+        self.page_titles.pop(page_id, None)
         self.current_page = self.pages[min(index, len(self.pages) - 1)]
         self.save()
         return True
@@ -469,6 +491,17 @@ class TaskStore:
         t.starred = bool(starred)
         self.save()
 
+    def set_attention(self, task_id, attention):
+        """设置/取消任务的关注标记;已完成的任务不接受关注标记。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        attention = bool(attention) and not t.completed
+        if t.attention == attention:
+            return
+        t.attention = attention
+        self.save()
+
     def complete(self, task_id):
         """完成任务;父项完成时子项一并完成,否则它们会留在列表里失去归属。"""
         t = self.get(task_id)
@@ -478,11 +511,13 @@ class TaskStore:
             t.completed_at = stamp
             t.deleted = False
             t.deleted_at = None
+            t.attention = False     # 完成了就不再是"待关注"
             for child in self.descendants(task_id):
                 if not self._is_active(child):
                     continue
                 child.completed = True
                 child.completed_at = stamp
+                child.attention = False
             self.save()
         return t
 
@@ -512,6 +547,7 @@ class TaskStore:
             task.completed_at = None
             task.deleted = False
             task.deleted_at = None
+            task.attention = False
             self._ensure_task_page(task)
             self._promote_if_orphaned(task)
         if not keep_position:
@@ -563,6 +599,7 @@ class TaskStore:
                 task.completed_at = None
                 task.deleted = False
                 task.deleted_at = None
+                task.attention = False
                 self._ensure_task_page(task)
                 restored.append(task)
         if restored:
@@ -583,14 +620,20 @@ class TaskStore:
             self.save()
         return removed
 
-    def replace_tasks(self, tasks, pages=None):
+    def replace_tasks(self, tasks, pages=None, page_titles=None):
         """用一批新任务整体替换现有数据(从 Markdown 加载),只落盘一次。
 
-        pages 给出时连页结构一起替换(没有则沿用当前页结构)。
+        pages 给出时连页结构与页标题一起替换(没有则沿用当前页结构)。
         """
         self.tasks = list(tasks)
         if pages is not None:
             self.pages = list(pages)
+            self.page_titles = {
+                page_id: " ".join(title.split())
+                for page_id, title in (page_titles or {}).items()
+                if isinstance(page_id, str) and isinstance(title, str)
+                and title.strip()
+            }
         self.current_page = self.pages[0] if self.pages else None
         self._normalize_tree()
         self._normalize_pages()

@@ -11,11 +11,10 @@ import pytest
 from PySide6.QtCore import Qt, QEvent, QPointF, QPoint
 from PySide6.QtGui import QMouseEvent, QFont, QEnterEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication
 
 from sticky_tasks.main_window import MainWindow, build_qss
 from sticky_tasks.app_settings import AppSettings
-from sticky_tasks.completed_panel import build_panel_qss
 from sticky_tasks.task_store import TaskStore
 
 
@@ -33,14 +32,12 @@ def _isolated_settings(tmp_path, monkeypatch):
 
 def test_task_scrollbars_share_wider_hover_handle():
     theme = AppSettings().to_theme()
-    main_qss = build_qss(theme)
-    completed_qss = build_panel_qss(theme)
+    qss = build_qss(theme)
 
-    for qss in (main_qss, completed_qss):
-        assert "width: 9px" in qss
-        assert "margin: 0 3px" in qss
-        assert "QScrollBar::handle:vertical:hover" in qss
-        assert "margin: 0 1px" in qss
+    assert "width: 9px" in qss
+    assert "margin: 0 3px" in qss
+    assert "QScrollBar::handle:vertical:hover" in qss
+    assert "margin: 0 1px" in qss
 
 
 def test_core_flow(app):
@@ -57,22 +54,20 @@ def test_core_flow(app):
         # 3 个活跃任务显示在列表
         assert len(w._active_items) == 3
 
-        # 完成第一个
+        # 完成第一个:任务留在列表原位,打上绿勾
         first = list(w._active_items.keys())[0]
         w.on_complete(first)
         app.processEvents()
-        assert len(w._active_items) == 2
+        assert len(w._active_items) == 3
         assert len(store.completed_tasks()) == 1
-        assert w.footer_btn.text().startswith("已完成  1")
+        assert w._active_items[first].task.completed is True
 
-        # 展开已完成面板并恢复
-        w.toggle_completed()
-        assert w.completed_panel.isVisible()
+        # 撤销完成,回到列表中的普通状态
         w.on_restore(first)
         app.processEvents()
         assert len(w._active_items) == 3
         assert len(store.completed_tasks()) == 0
-        assert w.footer_btn.text().startswith("已完成  0")
+        assert w._active_items[first].task.completed is False
 
         # 新建任务并填文本(默认展示 label,需先进入编辑态)
         w.add_task()
@@ -151,8 +146,8 @@ def test_persistence_reload_restores_ui(app):
         w = MainWindow(s2)
         w.show()
         app.processEvents()
-        assert len(w._active_items) == 1
-        assert w.footer_btn.text().startswith("已完成  1")
+        assert len(w._active_items) == 2
+        assert [i.task.completed for i in w._active_items.values()].count(True) == 1
 
 
 def test_lock_hides_controls_and_unlock_restores(app):
@@ -180,7 +175,6 @@ def test_lock_hides_controls_and_unlock_restores(app):
         assert not w._inline_add_btn.isVisible()
         assert w.header.lock_btn.isVisible()
         assert w.header.lock_btn._locked == True
-        assert not w.footer_btn.isVisible()
         assert not bar.isVisible()
         assert w.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
 
@@ -237,7 +231,6 @@ def test_click_lock_icon_toggles_lock_and_unlock(app):
         assert item.dot.isVisible()          # 完成状态保留可见
         assert not item.handle.isVisible()
         assert not w._inline_add_btn.isVisible()
-        assert not w.footer_btn.isVisible()
 
         # 锁定态圆点只做展示,点击不改变完成状态
         QTest.mouseClick(item.dot, Qt.LeftButton)
@@ -249,7 +242,6 @@ def test_click_lock_icon_toggles_lock_and_unlock(app):
         assert not w._locked
         assert item.dot.isVisible()
         assert w._inline_add_btn.isVisible()
-        assert w.footer_btn.isVisible()
 
 
 def test_macos_style_header_structure(app):
@@ -489,8 +481,8 @@ def test_edge_hover_sets_resize_cursor(app):
         w._apply_edge_cursor(None)  # 复位,避免污染后续测试
 
 
-def test_collapsed_footer_bottom_edge_can_resize(app):
-    """已完成栏折叠时,footer 底边仍能拖拽缩放窗口。"""
+def test_list_bottom_edge_can_resize(app):
+    """列表区域子控件贴近底边时,仍能拖拽窗口底边缩放。"""
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
         store.add("任务一")
@@ -507,25 +499,25 @@ def test_collapsed_footer_bottom_edge_can_resize(app):
             QEvent.MouseButtonPress, QPointF(x, y), QPointF(x, y),
             Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
         )
-        assert w.eventFilter(w.footer_btn, press) is True
+        assert w.eventFilter(w.container, press) is True
 
         move = QMouseEvent(
             QEvent.MouseMove, QPointF(x, y + 30), QPointF(x, y + 30),
             Qt.NoButton, Qt.LeftButton, Qt.NoModifier,
         )
-        assert w.eventFilter(w.footer_btn, move) is True
+        assert w.eventFilter(w.container, move) is True
 
         release = QMouseEvent(
             QEvent.MouseButtonRelease, QPointF(x, y + 30), QPointF(x, y + 30),
             Qt.LeftButton, Qt.NoButton, Qt.NoModifier,
         )
-        assert w.eventFilter(w.footer_btn, release) is True
+        assert w.eventFilter(w.container, release) is True
         assert w.height() > old_h
         w._apply_edge_cursor(None)
 
 
-def test_completed_right_click_delete(app):
-    """已完成任务通过右键删除信号删除后,store 与面板同步。"""
+def test_completed_task_delete_moves_to_history(app):
+    """已完成任务从列表删除后进历史记录。"""
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
         t = store.add("做完的")
@@ -534,15 +526,15 @@ def test_completed_right_click_delete(app):
         w.show()
         app.processEvents()
         assert len(store.completed_tasks()) == 1
+        assert t.id in w._active_items
 
-        # 模拟已完成行右键 → 删除
-        w.completed_panel.deleted.emit(t.id)
+        w.on_delete(t.id)
         app.processEvents()
         assert len(store.completed_tasks()) == 0
         assert store.get(t.id) is t
         assert t.deleted is True
         assert store.history_tasks() == [t]
-        assert w.footer_btn.text().startswith("已完成  0")
+        assert t.id not in w._active_items
 
 
 def test_completed_text_is_always_plain_text(app):
@@ -552,67 +544,15 @@ def test_completed_text_is_always_plain_text(app):
         task = store.add("<b>字面标签</b>")
         store.complete(task.id)
         w = MainWindow(store, settings_path=Path(d) / "settings.json")
-        w.toggle_completed()  # 折叠时不建行,展开后才补建
         app.processEvents()
-        row = w.completed_panel._row_for[task.id]
-        label = row.findChild(QLabel)
+        row = w._active_items[task.id]
+        label = row.label
 
         assert label.textFormat() == Qt.PlainText
         # label 存的是注入零宽空格的展示文本,去掉 ZWSP 后应还原原始文本
         assert label.text().replace("​", "") == "<b>字面标签</b>"
         # store 里始终是原始文本,不含零宽空格
         assert "​" not in store.get(task.id).text
-
-
-def test_completed_panel_wraps_long_unbreakable_text(app):
-    """已完成面板的连续数字/无空格长串也能换行显示。
-
-    与主列表同源 bug:QLabel.wordWrap 只在词边界换行。已完成行同样
-    注入零宽空格提供断行点,label 水平方向 Ignored 防撑宽。
-    """
-    with tempfile.TemporaryDirectory() as d:
-        store = TaskStore(Path(d) / "tasks.json")
-        task = store.add("2" * 200)
-        store.complete(task.id)
-        store.add("正常任务")
-        w = MainWindow(store, settings_path=Path(d) / "settings.json")
-        w.resize(320, 460)
-        w.show()
-        for _ in range(5):
-            app.processEvents()
-
-        # 展开已完成面板(否则面板隐藏态宽度是残留值,断言无意义)
-        w.toggle_completed()
-        for _ in range(5):
-            app.processEvents()
-
-        row = w.completed_panel._row_for[task.id]
-        label = row.findChild(QLabel)
-        line_h = label.fontMetrics().lineSpacing()
-        # 数字长串确实换行了
-        assert label.height() > line_h + 1
-        # 行没有被撑到内容宽度
-        assert row.width() <= w.width()
-        # content_height 能反映完整换行后的内容高度
-        assert w.completed_panel.content_height() > line_h * 2
-        # store 不被零宽空格污染
-        assert "​" not in store.get(task.id).text
-
-
-def test_collapsing_completed_panel_keeps_manual_height_change(app):
-    """展开状态下手动调整的高度，在折叠后继续保留。"""
-    with tempfile.TemporaryDirectory() as d:
-        store = TaskStore(Path(d) / "tasks.json")
-        w = MainWindow(store, settings_path=Path(d) / "settings.json")
-        w.show()
-        app.processEvents()
-
-        collapsed_h = w.height()
-        w.toggle_completed()
-        w.resize(w.width(), w.height() + 80)
-        w.toggle_completed()
-
-        assert w.height() == collapsed_h + 80
 
 
 def test_settings_window_closes_with_main_window(app):
@@ -790,55 +730,6 @@ def test_loaded_rows_do_not_animate_but_new_rows_do(app):
         assert new_item.graphicsEffect() is not None
 
 
-def test_completed_panel_uses_content_height_and_stays_on_screen(app):
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        task = store.add("已完成")
-        store.complete(task.id)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        screen = QApplication.primaryScreen().availableGeometry()
-        w.resize(320, 300)
-        w.move(screen.left() + 20, screen.bottom() - w.height() + 1)
-        w.show()
-        app.processEvents()
-
-        w.toggle_completed()
-        app.processEvents()
-        assert 42 <= w._expanded_panel_h < 160
-        assert w.frameGeometry().bottom() <= screen.bottom()
-
-
-def test_completed_panel_keeps_height_after_complete_restore_and_delete(app):
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        active = store.add("待完成")
-        completed = []
-        for index in range(5):
-            task = store.add(f"完成任务 {index}")
-            store.complete(task.id)
-            completed.append(task)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        w.toggle_completed()
-        app.processEvents()
-        initial_height = w.completed_panel.height()
-        assert initial_height > 80
-
-        w.on_complete(active.id)
-        app.processEvents()
-        assert w.completed_panel.height() > 80
-
-        w.on_restore(completed[0].id)
-        app.processEvents()
-        assert w.completed_panel.height() > 80
-
-        w.on_delete(completed[1].id)
-        app.processEvents()
-        assert w.completed_panel.height() > 80
-
-
 def test_window_geometry_is_restored_and_clamped_to_screen(app):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -876,94 +767,11 @@ def test_empty_hint_visibility_follows_task_count(app):
         app.processEvents()
         assert not w._empty_hint.isVisible()
 
-        # 完成唯一任务(非空,进已完成栏)后列表又空了
+        # 完成唯一任务后它仍留在列表里(绿勾+淡文字),列表不算空
         only_id = list(w._active_items.keys())[0]
         w.on_complete(only_id)
         app.processEvents()
-        assert w._empty_hint.isVisible()
-
-
-def test_expand_collapse_restores_exact_geometry(app):
-    """展开/折叠已完成面板后,窗口几何精确回到原位。"""
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        task = store.add("做完的")
-        store.complete(task.id)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.move(120, 80)
-        w.resize(300, 400)
-        w.show()
-        app.processEvents()
-        geo = (w.x(), w.y(), w.width(), w.height())
-
-        w.toggle_completed()
-        app.processEvents()
-        assert w.height() == geo[3] + w._expanded_panel_h
-
-        w.toggle_completed()
-        app.processEvents()
-        assert (w.x(), w.y(), w.width(), w.height()) == geo
-        assert w._panel_lift == 0
-
-
-def test_expand_near_screen_bottom_lifts_and_collapse_restores(app):
-    """贴屏幕底边展开时窗口上移避让,折叠后精确回到原位。"""
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        task = store.add("做完的")
-        store.complete(task.id)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        screen = QApplication.primaryScreen().availableGeometry()
-        w.resize(320, 320)
-        w.move(screen.left() + 40, screen.bottom() - 320 + 1)
-        w.show()
-        app.processEvents()
-        y0, h0 = w.y(), w.height()
-
-        w.toggle_completed()
-        app.processEvents()
-        assert w.frameGeometry().bottom() <= screen.bottom()
-        assert w.y() < y0
-        assert w._panel_lift > 0
-
-        w.toggle_completed()
-        app.processEvents()
-        assert w.height() == h0
-        assert w.y() == y0
-        assert w._panel_lift == 0
-
-
-def test_expanded_panel_shrink_then_collapse_restores(app):
-    """展开期间面板内容变少(高度收缩),折叠后仍精确回到原位。"""
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        task = store.add("做完的")
-        store.complete(task.id)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        screen = QApplication.primaryScreen().availableGeometry()
-        w.resize(320, 320)
-        w.move(screen.left() + 40, screen.bottom() - 320 + 1)
-        w.show()
-        app.processEvents()
-        y0, h0 = w.y(), w.height()
-
-        w.toggle_completed()
-        app.processEvents()
-        expanded_h = w.height()
-
-        # 删掉唯一的已完成任务 → 面板高度收缩
-        w.on_delete(task.id)
-        app.processEvents()
-        assert w.height() < expanded_h
-
-        w.toggle_completed()
-        app.processEvents()
-        assert w.height() == h0
-        assert w.y() == y0
-        assert w._panel_lift == 0
+        assert not w._empty_hint.isVisible()
 
 
 def test_edge_fade_pixmap_is_cached_until_resize_or_theme_change(app):
@@ -1035,7 +843,7 @@ def test_pin_state_restored_on_startup(app):
 
 
 def test_eye_masks_text_across_views(app):
-    """隐藏态下主列表、已完成面板、历史窗口统一显示掩码,新建任务同样掩码。"""
+    """隐藏态下主列表(含已完成行)、历史窗口统一显示掩码,新建任务同样掩码。"""
     from sticky_tasks.task_item import TEXT_MASK
 
     with tempfile.TemporaryDirectory() as d:
@@ -1048,15 +856,13 @@ def test_eye_masks_text_across_views(app):
         w.show()
         app.processEvents()
 
-        item = list(w._active_items.values())[0]
+        item = w._active_items[list(w._active_items)[0]]
+        done_item = w._active_items[done.id]
         assert "保留的任务" in item.label.text().replace("\u200b", "")
 
         w.set_text_hidden(True)
         assert item.label.text() == TEXT_MASK
-        w.toggle_completed()
-        app.processEvents()
-        row = w.completed_panel._row_for[done.id]
-        assert row.findChild(QLabel).text() == TEXT_MASK
+        assert done_item.label.text() == TEXT_MASK
 
         # 隐藏态下新建并编辑任务,提交后仍为掩码(编辑框内是真实文本)
         w.add_task()
@@ -1081,7 +887,7 @@ def test_eye_masks_text_across_views(app):
         w.set_text_hidden(False)
         assert "保留的任务" in item.label.text().replace("\u200b", "")
         assert new_item.label.text().replace("\u200b", "") == "新增机密"
-        assert "机密任务" in row.findChild(QLabel).text().replace("\u200b", "")
+        assert "机密任务" in done_item.label.text().replace("\u200b", "")
 
 
 def test_header_menu_contains_quit_and_minimize(app, monkeypatch):
@@ -1239,7 +1045,7 @@ def test_trailing_icon_slots_keep_star_column_aligned(app):
         store.add("子", parent_id=parent.id)
         plain = store.add("普通")
         done = store.add("完成")
-        AppSettings(completed_in_panel=False).save(root / "settings.json")
+        AppSettings().save(root / "settings.json")
         w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
@@ -1319,7 +1125,7 @@ def test_star_hidden_for_children_visible_when_locked_or_completed(app):
         root = Path(d)
         store = TaskStore(root / "tasks.json")
         task = store.add("任务")
-        AppSettings(completed_in_panel=False).save(root / "settings.json")
+        AppSettings().save(root / "settings.json")
         w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
@@ -1369,13 +1175,17 @@ def test_completing_parent_cascades_to_children(app):
 
         assert [t.id for t in store.active_tasks()] == [other.id]
         assert {t.id for t in store.completed_tasks()} == {parent.id, child.id}
-        assert set(w._active_items) == {other.id}
+        # 完成行留在列表原位,父项与子项都带绿勾
+        assert set(w._active_items) == {parent.id, child.id, other.id}
+        assert w._active_items[parent.id].task.completed is True
+        assert w._active_items[child.id].task.completed is True
+        assert w._active_items[other.id].task.completed is False
 
-        # 恢复父项时子项一起回来
+        # 恢复父项时子项一起回来,顺序保持在原位
         w.on_restore(parent.id)
         app.processEvents()
         assert [row.task.id for row in w._ordered_task_items()] == [
-            other.id, parent.id, child.id,
+            parent.id, child.id, other.id,
         ]
 
 
@@ -1458,7 +1268,9 @@ def test_empty_parent_is_completed_instead_of_deleted(app):
         assert store.get(parent.id) is not None
         assert store.get(child.id) is not None
         assert store.get(child.id).completed is True
-        assert w._active_items == {}
+        # 已完成的分组和子项仍留在列表里
+        assert set(w._active_items) == {parent.id, child.id}
+        assert w._active_items[parent.id].task.completed is True
 
 
 def _enter_event(widget):
@@ -1536,113 +1348,6 @@ def test_history_window_shows_parent_task_name(app):
         assert rows[child.id].text(0) == TEXT_MASK
         assert rows[child.id].text(1) == TEXT_MASK
         assert rows[parent.id].text(1) == "—"
-
-
-def test_completed_panel_lists_each_task_and_marks_parent(app):
-    """已完成面板逐条列出;子项标出上级,恢复子项时父项一起回来。"""
-    with tempfile.TemporaryDirectory() as d:
-        store, w, parent, child, other = _tree_window(Path(d))
-        w.on_complete(parent.id)
-        app.processEvents()
-        w.toggle_completed()
-        app.processEvents()
-
-        # 父项和子项各占一行,子项标出它属于哪一组
-        assert set(w.completed_panel._row_for) == {parent.id, child.id}
-        parent_row = w.completed_panel._row_for[parent.id]
-        child_row = w.completed_panel._row_for[child.id]
-        assert parent_row.hint is None
-        assert child_row.hint.text() == "↳ 本周"
-        assert child_row.with_parent is True
-
-        # 点子项恢复:父项作为容器一起回来,而不是把子项提升成顶层
-        w.on_restore(child.id)
-        app.processEvents()
-
-        assert store.get(child.id).parent_id == parent.id
-        assert [t.id for t in store.ordered_active()] == [other.id, parent.id, child.id]
-        assert w.completed_panel._row_for == {}
-        assert [r.task.id for r in w._ordered_task_items()] == [
-            other.id, parent.id, child.id,
-        ]
-
-
-def test_completed_panel_restores_parent_group_from_parent_row(app):
-    """点父项那一行恢复的是整组。"""
-    with tempfile.TemporaryDirectory() as d:
-        store, w, parent, child, other = _tree_window(Path(d))
-        w.on_complete(parent.id)
-        app.processEvents()
-
-        w.on_restore(parent.id)
-        app.processEvents()
-
-        assert [t.id for t in store.ordered_active()] == [other.id, parent.id, child.id]
-        assert w.completed_panel._row_for == {}
-
-
-def test_completed_panel_marks_child_completed_alone(app):
-    """单独完成的子项自己占一行,标出上级;恢复后回到原分组。"""
-    from sticky_tasks.task_item import TEXT_MASK
-
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        parent = store.add("本周")
-        child = store.add("写周报", parent_id=parent.id)
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        w.on_complete(child.id)          # 只完成子项,父项还在列表里
-        app.processEvents()
-        w.toggle_completed()
-        app.processEvents()
-
-        row = w.completed_panel._row_for[child.id]
-        assert row.hint.text() == "↳ 本周"
-        assert row.with_parent is False   # 上级还在列表里,无需连带恢复
-
-        # 隐私模式:上级名称(含 tooltip)也要打码
-        assert row.hint.toolTip() == "本周"
-        w.set_text_hidden(True)
-        assert row.hint.text() == f"↳ {TEXT_MASK}"
-        assert row.hint.toolTip() == TEXT_MASK
-        w.set_text_hidden(False)
-        assert row.hint.text() == "↳ 本周"
-        assert row.hint.toolTip() == "本周"
-
-        w.on_restore(child.id)
-        app.processEvents()
-        assert [t.id for t in store.ordered_active()] == [parent.id, child.id]
-        assert store.get(child.id).parent_id == parent.id
-
-
-def test_completed_panel_defers_rows_until_expanded(app):
-    """折叠时不建行(大列表下完成/恢复不卡),展开才补建并差量复用。"""
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        first = store.add("第一")
-        second = store.add("第二")
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-
-        w.on_complete(first.id)
-        app.processEvents()
-        assert w.completed_panel._row_for == {}
-        assert len(w.completed_panel._pending_entries) == 1
-
-        w.toggle_completed()
-        app.processEvents()
-        assert set(w.completed_panel._row_for) == {first.id}
-        first_row = w.completed_panel._row_for[first.id]
-
-        # 展开状态下再完成一条:未变的行原样复用,只为新任务建行
-        w.on_complete(second.id)
-        app.processEvents()
-        assert w.completed_panel._row_for[first.id] is first_row
-        assert set(w.completed_panel._row_for) == {first.id, second.id}
-        w.close()
 
 
 def test_drag_persists_when_last_moves_do_not_change_order(app):
@@ -1763,15 +1468,13 @@ def test_row_height_refits_when_chevron_appears(app):
 
 
 def test_completed_stays_inline_with_green_check(app):
-    """关闭"放入已完成栏"后,完成任务留在原位,点绿勾原地撤销。"""
+    """完成任务留在原位,点绿勾原地撤销。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
         first = store.add("第一")
         second = store.add("第二")
-        settings_path = root / "settings.json"
-        AppSettings(completed_in_panel=False).save(settings_path)
-        w = MainWindow(store, settings_path=settings_path)
+        w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
 
@@ -1784,13 +1487,12 @@ def test_completed_stays_inline_with_green_check(app):
         assert item.dot._completed is True
         # 完成行文字降透明度,和未完成行拉开辨识度
         assert "rgba(" in item.label.styleSheet()
-        assert not w.footer_btn.isVisible()
         assert [
             t.id for t in store.ordered_active(include_completed=True)
         ] == [first.id, second.id]
 
-        # 再点绿勾 = 原地撤销完成
-        w.on_complete(first.id)
+        # 撤销完成 = 回到普通圆圈,文字恢复原色
+        w.on_restore(first.id)
         app.processEvents()
         assert store.get(first.id).completed is False
         assert item.label.styleSheet() == ""
@@ -1798,14 +1500,12 @@ def test_completed_stays_inline_with_green_check(app):
 
 
 def test_completed_dot_muted_until_row_hover(app):
-    """内联完成行:绿色对勾平时半透明,悬停整行时恢复实心。"""
+    """完成行:绿色对勾平时半透明,悬停整行时恢复实心。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
         task = store.add("任务")
-        settings_path = root / "settings.json"
-        AppSettings(completed_in_panel=False).save(settings_path)
-        w = MainWindow(store, settings_path=settings_path)
+        w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
 
@@ -1822,14 +1522,12 @@ def test_completed_dot_muted_until_row_hover(app):
 
 
 def test_completed_inline_dims_theme_text_color(app):
-    """内联完成行按主题文字色降透明度;撤销后恢复主题原色。"""
+    """完成行按主题文字色降透明度;撤销后恢复主题原色。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
         task = store.add("任务")
-        settings_path = root / "settings.json"
-        AppSettings(completed_in_panel=False).save(settings_path)
-        w = MainWindow(store, settings_path=settings_path)
+        w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
 
@@ -1842,47 +1540,39 @@ def test_completed_inline_dims_theme_text_color(app):
         css = item.label.styleSheet()
         assert f"rgba({base.red()},{base.green()},{base.blue()},120)" in css
 
-        w.on_complete(task.id)
+        w.on_restore(task.id)
         app.processEvents()
         assert item.label.styleSheet() == ""
         w.close()
 
 
-def test_completed_mode_toggle_resyncs_list(app):
-    """设置开关切换后,完成项在"面板"和"主列表"之间迁移。"""
+def test_attention_dims_text_like_completed(app):
+    """关注态文字同样变淡,并像完成行一样在取消后恢复。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
-        first = store.add("第一")
-        second = store.add("第二")
-        settings_path = root / "settings.json"
-        AppSettings(completed_in_panel=True).save(settings_path)
-        w = MainWindow(store, settings_path=settings_path)
+        task = store.add("任务")
+        w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
 
-        w.on_complete(first.id)
-        app.processEvents()
-        assert len(w._active_items) == 1
-        assert w.footer_btn.isVisible()
+        item = w._active_items[task.id]
+        assert item.label.styleSheet() == ""
 
-        w.settings.completed_in_panel = False
-        w._on_settings_changed()
+        store.set_attention(task.id, True)
+        w._sync_tree()
         app.processEvents()
-        assert set(w._active_items) == {first.id, second.id}
-        assert not w.footer_btn.isVisible()
-        assert w.completed_panel._row_for == {}
+        base = w.theme.text_color
+        assert (
+            f"rgba({base.red()},{base.green()},{base.blue()},120)"
+            in item.label.styleSheet()
+        )
 
-        w.settings.completed_in_panel = True
-        w._on_settings_changed()
+        store.set_attention(task.id, False)
+        w._sync_tree()
         app.processEvents()
-        assert set(w._active_items) == {second.id}
-        assert w.footer_btn.isVisible()
-        # 面板折叠时只攒内容不建行;展开后才补建
-        assert w.completed_panel._row_for == {}
-        w.toggle_completed()
-        app.processEvents()
-        assert first.id in w.completed_panel._row_for
+        assert item.label.styleSheet() == ""
+        w.close()
 
 
 def test_drag_handle_reorders_and_persists(app):
@@ -2010,7 +1700,7 @@ def test_drag_handle_reorders_completed_items_inline(app):
         first = store.add("第一")
         second = store.add("第二")
         settings_path = root / "settings.json"
-        AppSettings(completed_in_panel=False).save(settings_path)
+        AppSettings().save(settings_path)
         w = MainWindow(store, settings_path=settings_path)
         w.show()
         app.processEvents()
@@ -2056,7 +1746,7 @@ def test_drag_handle_reorders_completed_items_inline(app):
 
 
 def test_settings_gear_stays_bottom_right(app):
-    """设置齿轮固定贴窗口右下角:面板折叠/展开/内联完成模式下都不移动。"""
+    """设置齿轮固定贴窗口右下角:完成任务后也不移动。"""
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
         store.add("买牛奶")
@@ -2075,17 +1765,7 @@ def test_settings_gear_stays_bottom_right(app):
         assert right <= 20 and bottom <= 20
 
         w.on_complete(list(w._active_items.keys())[0])
-        w.toggle_completed()
         app.processEvents()
-        assert w.completed_panel.isVisible()
-        right, bottom = gear_margins()
-        assert right <= 20 and bottom <= 20
-
-        w.toggle_completed()
-        w.settings.completed_in_panel = False
-        w._sync_completed_mode()
-        app.processEvents()
-        assert not w.footer_btn.isVisible()
         assert w.settings_btn.isVisible()
         right, bottom = gear_margins()
         assert right <= 20 and bottom <= 20
@@ -2415,7 +2095,7 @@ def test_tab_key_adds_task_when_not_editing(app):
         w.close()
 
 
-def test_add_page_switches_and_completed_panel_follows_page(app):
+def test_add_page_switches_and_completed_rows_follow_page(app):
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
         store.add("第一页任务")
@@ -2437,20 +2117,14 @@ def test_add_page_switches_and_completed_panel_follows_page(app):
 
         w.on_complete(second.id)
         app.processEvents()
-        assert w.footer_btn.text().startswith("已完成  1")
-        # 面板折叠时不建行,展开后补建当前页的完成项
-        assert w.completed_panel._row_for == {}
-        w.toggle_completed()
-        app.processEvents()
-        assert set(w.completed_panel._row_for) == {second.id}
+        # 完成项留在本页列表里,带绿勾
+        assert w._active_items[second.id].task.completed is True
 
-        # 回到第一页:列表与已完成统计各自独立
+        # 回到第一页:每页只显示自己的任务
         QTest.mouseClick(w.prev_page_btn, Qt.LeftButton)
         app.processEvents()
         assert w.page_label.text() == "1/2"
         assert [i.task.text for i in w._active_items.values()] == ["第一页任务"]
-        assert w.footer_btn.text().startswith("已完成  0")
-        assert w.completed_panel._row_for == {}
         w.close()
 
 
@@ -2484,7 +2158,6 @@ def test_delete_page_asks_and_moves_tasks_to_history(app, monkeypatch):
         assert w.page_label.text() == "1/1"
         assert store.get(task.id).deleted
         assert [i.task.text for i in w._active_items.values()] == ["第一页任务"]
-        assert w.footer_btn.text().startswith("已完成  0")
         w.close()
 
 
@@ -2559,3 +2232,163 @@ def test_lock_hides_add_page_but_keeps_pager_usable(app):
         app.processEvents()
         assert w.page_label.text() == "2/2"
         w.close()
+
+
+# ---- 圆点三态轮换 ----
+def test_dot_cycles_circle_check_attention(app, tmp_path):
+    """圆圈 → 对号 → 关注(小旗) → 圆圈;关注态留在列表,不算完成。"""
+    settings = AppSettings()
+    settings.save(tmp_path / "settings.json")
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("甲")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    dot = w._active_items[task.id].dot
+
+    QTest.mouseClick(dot, Qt.LeftButton)
+    app.processEvents()
+    assert store.get(task.id).completed is True
+    assert dot._completed is True
+
+    QTest.mouseClick(dot, Qt.LeftButton)
+    app.processEvents()
+    current = store.get(task.id)
+    assert current.completed is False
+    assert current.attention is True
+    assert task.id in w._active_items      # 关注态留在主列表
+    assert dot._attention is True
+
+    QTest.mouseClick(dot, Qt.LeftButton)
+    app.processEvents()
+    current = store.get(task.id)
+    assert current.attention is False
+    assert current.completed is False
+    assert dot._attention is False
+    w.close()
+
+
+# ---- 页标题 ----
+def test_page_title_hidden_until_set_and_follows_pages(app):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        store = TaskStore(root / "tasks.json")
+        store.add("甲")
+        w = MainWindow(store, settings_path=root / "settings.json")
+        w.show()
+        app.processEvents()
+        assert not w.page_title_bar.isVisible()
+
+        w.page_title_bar.begin_edit()
+        app.processEvents()
+        assert w.page_title_bar.edit.isVisible()
+        w.page_title_bar.edit.setText("周计划")
+        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
+        app.processEvents()
+        assert store.page_title() == "周计划"
+        assert w.page_title_bar.isVisible()
+        assert w.page_title_bar.label.text() == "周计划"
+
+        # 新页没有标题 → 隐藏;返回第一页又显示
+        w.add_page()
+        app.processEvents()
+        assert not w.page_title_bar.isVisible()
+        w.switch_page(-1)
+        app.processEvents()
+        assert w.page_title_bar.isVisible()
+        assert w.page_title_bar.label.text() == "周计划"
+        w.close()
+
+
+def test_page_title_escape_cancels_and_clear_removes(app):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        store = TaskStore(root / "tasks.json")
+        w = MainWindow(store, settings_path=root / "settings.json")
+        w.show()
+        app.processEvents()
+
+        w.page_title_bar.begin_edit()
+        w.page_title_bar.edit.setText("临时")
+        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Escape)
+        app.processEvents()
+        assert store.page_title() == ""
+        assert not w.page_title_bar.isVisible()
+
+        w.page_title_bar.begin_edit()
+        w.page_title_bar.edit.setText("标题")
+        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
+        app.processEvents()
+        assert store.page_title() == "标题"
+
+        # 清空提交 = 删除标题并隐藏
+        w.page_title_bar.begin_edit()
+        w.page_title_bar.edit.setText("")
+        QTest.keyClick(w.page_title_bar.edit, Qt.Key_Return)
+        app.processEvents()
+        assert store.page_title() == ""
+        assert not w.page_title_bar.isVisible()
+        w.close()
+
+
+def test_page_title_read_only_when_locked_and_hidden_in_privacy(app):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        store = TaskStore(root / "tasks.json")
+        store.set_page_title("周计划")
+        w = MainWindow(store, settings_path=root / "settings.json")
+        w.show()
+        app.processEvents()
+        assert w.page_title_bar.isVisible()
+
+        w.set_locked(True)
+        w.page_title_bar.begin_edit()
+        assert not w.page_title_bar.edit.isVisible()
+        assert w.page_title_bar.isVisible()      # 锁定只禁编辑,展示保留
+
+        w.set_locked(False)
+        w.set_text_hidden(True)
+        assert not w.page_title_bar.isVisible()  # 隐私模式不泄露标题
+
+        w.set_text_hidden(False)
+        assert w.page_title_bar.isVisible()
+        w.close()
+
+
+def test_page_menu_offers_title_action(app, monkeypatch):
+    from sticky_tasks import main_window as mw
+
+    captured = {}
+
+    class FakeAction:
+        def __init__(self, text):
+            self.text = text
+
+        def setEnabled(self, enabled):
+            pass
+
+    class FakeMenu:
+        def __init__(self, parent=None):
+            self._actions = []
+
+        def addAction(self, text, slot=None):
+            action = FakeAction(text)
+            self._actions.append(action)
+            return action
+
+        def exec(self, *args):
+            captured["actions"] = [a.text for a in self._actions]
+            return self._actions[0]             # 选第一项:设置标题
+
+    monkeypatch.setattr(mw, "QMenu", FakeMenu)
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        w = MainWindow(TaskStore(root / "tasks.json"),
+                       settings_path=root / "settings.json")
+        w.show()
+        app.processEvents()
+        w._show_page_menu(QPoint(0, 0))
+        app.processEvents()
+
+    assert captured["actions"][0] == "设置本页标题…"
+    assert w.page_title_bar.edit.isVisible()

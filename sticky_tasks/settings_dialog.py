@@ -53,23 +53,6 @@ QPushButton#actionBtn {
 QPushButton#actionBtn:hover {
     background: rgba(255,255,255,14);
 }
-QPushButton#toggleBtn {
-    text-align: left;
-    padding: 7px 10px;
-    background: rgba(255,255,255,6);
-    border: 1px solid rgba(255,255,255,16);
-    border-radius: 7px;
-    color: #c8c8d2;
-    font-size: 12px;
-}
-QPushButton#toggleBtn:hover {
-    background: rgba(255,255,255,12);
-}
-QPushButton#toggleBtn:checked {
-    background: rgba(63,185,80,52);
-    border-color: rgba(63,185,80,190);
-    color: #e9f7ec;
-}
 QSlider::groove:horizontal {
     height: 4px;
     background: rgba(255,255,255,20);
@@ -334,19 +317,6 @@ class SettingsWindow(QWidget):
 
         root.addWidget(self._separator())
 
-        # ---- 已完成任务展示方式 ----
-        self._completed_btn = QPushButton()
-        self._completed_btn.setObjectName("toggleBtn")
-        self._completed_btn.setCheckable(True)
-        self._completed_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        self._completed_btn.setToolTip(t("settings.completed_in_panel_tip"))
-        self._completed_btn.setChecked(self._settings.completed_in_panel)
-        self._sync_completed_btn_text()
-        self._completed_btn.toggled.connect(self._on_completed_mode_toggled)
-        root.addWidget(self._completed_btn)
-
-        root.addWidget(self._separator())
-
         # ---- 语言 ----
         lang_row = QHBoxLayout()
         lang_row.addWidget(self._row_label(t("settings.language")))
@@ -407,15 +377,6 @@ class SettingsWindow(QWidget):
             if focused is not None:
                 focused.clearFocus()
         return super().eventFilter(obj, event)
-
-    def _sync_completed_btn_text(self):
-        mark = "✓" if self._completed_btn.isChecked() else "○"
-        self._completed_btn.setText(f"{mark}  {t('settings.completed_in_panel')}")
-
-    def _on_completed_mode_toggled(self, checked):
-        self._settings.completed_in_panel = bool(checked)
-        self._sync_completed_btn_text()
-        self.changed.emit()
 
     # ---- 语言(两段式确认:确认切换 → 提示重启) ----
     def _on_language_changed(self, index):

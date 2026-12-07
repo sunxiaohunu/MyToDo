@@ -105,7 +105,6 @@ class AppSettings:
     bg_opacity: int = 238
     language: str = "zh"  # zh / en,界面语言,重启后生效
     always_on_top: bool = False  # 图钉置顶状态,重启后保持
-    completed_in_panel: bool = True  # 已完成任务是否移入底部面板;False 则留在列表里打绿勾
     show_clock: bool = False  # 标题栏是否显示日期时间(替代静态标题)
     window_x: int | None = None
     window_y: int | None = None
@@ -148,8 +147,6 @@ class AppSettings:
             s.language = lang
         if type(data.get("always_on_top")) is bool:
             s.always_on_top = data["always_on_top"]
-        if type(data.get("completed_in_panel")) is bool:
-            s.completed_in_panel = data["completed_in_panel"]
         if type(data.get("show_clock")) is bool:
             s.show_clock = data["show_clock"]
         for key in ("font_size", "bg_opacity"):

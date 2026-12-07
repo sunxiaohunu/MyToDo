@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt, QEvent, QTimer, QPoint, QPointF
 from PySide6.QtGui import (
     QCursor, QTextCursor, QTextLayout, QTextOption, QPainter, QColor, QPen,
-    QFont, QPainterPath,
+    QFont, QPainterPath, QPolygonF,
 )
 
 from .app_settings import Theme
@@ -59,7 +59,7 @@ def wrap_for_label(text):
 
 
 class DotButton(QWidget):
-    """自绘圆形完成按钮:悬停时圈内浮现对勾预览,已完成时显示绿底白勾。"""
+    """自绘圆形状态按钮:未完成空心圈 → 完成绿勾 → 关注小旗,点击轮换。"""
     clicked = Signal()
 
     _DONE_COLOR = QColor("#3fb950")
@@ -69,26 +69,46 @@ class DotButton(QWidget):
         self.setFixedSize(18, 18)
         self.setCursor(QCursor(Qt.PointingHandCursor))
         self.setFocusPolicy(Qt.NoFocus)
-        self.setToolTip(t("task.mark_done"))
         self._hovered = False
         self._row_hovered = False   # 整行悬停;完成行靠它恢复亮度
         self._completed = False
+        self._attention = False
         self._normal_color = QColor("#55555f")
         self._accent_color = QColor("#5ea0ff")
         self._pressed = False
         self.setMouseTracking(True)
+        self._sync_tooltip()
 
     def set_theme(self, theme: Theme):
         self._normal_color = theme.icon_color
         self._accent_color = theme.accent_color
         self.update()
 
+    def _sync_tooltip(self):
+        if self._completed:
+            self.setToolTip(t("task.restore"))
+        elif self._attention:
+            self.setToolTip(t("task.clear_attention"))
+        else:
+            self.setToolTip(t("task.mark_done"))
+
     def set_completed(self, completed):
         completed = bool(completed)
+        if completed:
+            self._attention = False   # 完成了就不再是关注态
         if completed == self._completed:
+            self.update()
             return
         self._completed = completed
-        self.setToolTip(t("task.restore") if completed else t("task.mark_done"))
+        self._sync_tooltip()
+        self.update()
+
+    def set_attention(self, attention):
+        attention = bool(attention) and not self._completed
+        if attention == self._attention:
+            return
+        self._attention = attention
+        self._sync_tooltip()
         self.update()
 
     def set_row_hovered(self, hovered):
@@ -121,6 +141,27 @@ class DotButton(QWidget):
             cx, cy = self.width() / 2, self.height() / 2
             p.drawLine(QPointF(cx - 4.0, cy + 0.2), QPointF(cx - 1.0, cy + 3.2))
             p.drawLine(QPointF(cx - 1.0, cy + 3.2), QPointF(cx + 4.2, cy - 3.0))
+            p.end()
+            return
+        if self._attention:
+            # 关注态:灰色空心圈 + 小旗子(flagged 的通用符号)。轻提示,
+            # 颜色与普通圆圈一致,不抢未完成项的视觉重量。
+            p.setPen(QPen(self._normal_color, 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(r)
+            cx, cy = self.width() / 2, self.height() / 2
+            pole_x = cx - 2.2
+            pen = QPen(self._normal_color, 1.4)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(pole_x, cy - 3.6), QPointF(pole_x, cy + 3.6))
+            p.setPen(Qt.NoPen)
+            p.setBrush(self._normal_color)
+            p.drawPolygon(QPolygonF([
+                QPointF(pole_x, cy - 3.6),
+                QPointF(cx + 3.2, cy - 1.9),
+                QPointF(pole_x, cy - 0.2),
+            ]))
             p.end()
             return
         if self._hovered:
@@ -539,7 +580,7 @@ class TaskItem(QWidget):
     """一行任务。
 
     - 拖行首把手(或长按文字)→ 拖动排序
-    - 点圆点 → completed(task_id);已完成态点绿勾 → 主窗口撤销完成
+    - 点圆点 → completed(task_id);主窗口按 圆圈→对号→关注→圆圈 轮换
     - 点右侧箭头 → collapse_toggled(task_id)
     - 鼠标停在行上时行尾出现小加号,点它 → subtask_requested(task_id)
     - 顶层任务行尾有星标,点它切换重要标记 → star_toggled(task_id, starred)
@@ -565,6 +606,7 @@ class TaskItem(QWidget):
         self.task = task
         self._locked = False
         self._completed = bool(task.completed)
+        self._attention = bool(task.attention) and not self._completed
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
         self._hovered = False
         self._level = task.level          # 0 = 顶层,1 = 子项
@@ -604,6 +646,7 @@ class TaskItem(QWidget):
         # 圆点:QPainter 手绘正圆
         self.dot = DotButton()
         self.dot.set_completed(self._completed)
+        self.dot.set_attention(self._attention)
         self.dot.clicked.connect(self._on_dot_clicked)
         lay.addWidget(self.dot)
 
@@ -718,15 +761,27 @@ class TaskItem(QWidget):
         点绿勾再撤销时由主窗口处理。
         """
         completed = bool(completed)
+        if completed:
+            self._attention = False   # 完成了就不再是关注态
         if completed == self._completed:
             return
         self._completed = completed
         self.dot.set_completed(completed)
+        self.dot.set_attention(self._attention)
         self._apply_text_style()   # 完成行文字透明度跟着完成态走
         self._sync_plus()
         self._sync_star()
         self._schedule_fit_height()  # 加号显隐改变文字可用宽度
         self.update()
+
+    def set_attention(self, attention):
+        """关注态:圆点换成灰色小旗;文字变淡,和完成行一样退居次要。"""
+        attention = bool(attention) and not self._completed
+        if attention == self._attention:
+            return
+        self._attention = attention
+        self.dot.set_attention(attention)
+        self._apply_text_style()
 
     def _on_dot_clicked(self):
         """锁定态只展示完成状态,点击不改变任务。"""
@@ -763,12 +818,11 @@ class TaskItem(QWidget):
         self.star_toggled.emit(self.task.id, self.task.starred)
 
     def _apply_text_style(self):
-        """完成行统一降透明度,和未完成行拉开辨识度。
+        """完成/关注行统一降透明度,和普通未完成行拉开辨识度。
 
-        只有内联完成模式(已完成任务留在主列表)才会出现完成行;
         降透明度基于主题文字色计算。
         """
-        if self._completed:
+        if self._completed or self._attention:
             base = QColor(self._text_color)
             self.label.setStyleSheet(
                 f"color: rgba({base.red()},{base.green()},{base.blue()},120);"

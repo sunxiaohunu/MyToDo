@@ -33,9 +33,9 @@ def test_en_translation():
 
 def test_placeholder_formatting():
     set_language("zh")
-    assert t("main.completed_count", n=3) == "已完成  3"
+    assert t("page.tooltip", index=1, total=3) == "第 1 页 / 共 3 页，右键可删除本页"
     set_language("en")
-    assert t("main.completed_count", n=3) == "Completed  3"
+    assert t("page.tooltip", index=1, total=3) == "Page 1 of 3 — right-click to delete this page"
 
 
 def test_unknown_language_falls_back_to_zh():
