@@ -459,7 +459,20 @@ class TaskStore:
         if page_id is None:
             page_id = self.current_page_id
         task = Task(id=str(uuid.uuid4()), text=text, parent_id=parent_id, page_id=page_id)
-        self.tasks.append(task)
+        if parent_id is None:
+            # 新顶层任务排在当前页未完成任务的末尾,已完成/已删除的行之后;
+            # 页内没有未完成任务时直接追加。
+            index = len(self.tasks)
+            for i, other in enumerate(self.tasks):
+                if (
+                    other.page_id == page_id
+                    and not other.completed
+                    and not other.deleted
+                ):
+                    index = i + 1
+            self.tasks.insert(index, task)
+        else:
+            self.tasks.append(task)
         self.save()
         return task
 

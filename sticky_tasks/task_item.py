@@ -1,15 +1,19 @@
 ﻿"""单个任务项:圆点(点击完成)+ 文字(右键编辑/删除)+ 行尾加号/折叠箭头。"""
 
 import math
+import re
+from pathlib import Path
 
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QLabel, QStackedWidget,
-    QMenu, QFrame, QPlainTextEdit, QSizePolicy, QApplication,
+    QMenu, QFrame, QPlainTextEdit, QSizePolicy, QApplication, QSpacerItem,
 )
-from PySide6.QtCore import Signal, Qt, QEvent, QTimer, QPoint, QPointF
+from PySide6.QtCore import (
+    Signal, Qt, QEvent, QTimer, QPoint, QPointF, QRectF, QUrl,
+)
 from PySide6.QtGui import (
     QCursor, QTextCursor, QTextLayout, QTextOption, QPainter, QColor, QPen,
-    QFont, QPainterPath, QPolygonF,
+    QFont, QPainterPath, QPainterPathStroker, QPolygonF, QDesktopServices,
 )
 
 from .app_settings import Theme
@@ -19,7 +23,27 @@ ZWSP = "​"  # 零宽空格 U+200B,提供 QLabel 任意字符处的断行点
 
 TEXT_MASK = "•••"  # 隐藏任务内容时的固定掩码:不泄露字数与行数
 
+_ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+
+
+def local_path_target(text):
+    """整条文本是一条存在的本机绝对路径时返回该路径,否则 None。
+
+    只认 Windows 盘符/UNC 与 POSIX 绝对路径;相对路径、网址都不算。
+    """
+    candidate = (text or "").strip()
+    if not candidate or "\n" in candidate or "\r" in candidate:
+        return None
+    if not _ABS_PATH.match(candidate):
+        return None
+    try:
+        return candidate if Path(candidate).exists() else None
+    except OSError:
+        return None
+
+
 CHILD_INDENT = 16  # 子项相对父项的缩进宽度(与父项圆点直径同量级)
+OPEN_GAP = 6       # 打开符号与路径文字之间的间距
 
 _MENU_QSS = """
 QMenu {
@@ -56,8 +80,6 @@ def wrap_for_label(text):
     )
 
 
-
-
 class DotButton(QWidget):
     """自绘圆形状态按钮:未完成空心圈 → 完成绿勾 → 关注小旗,点击轮换。"""
     clicked = Signal()
@@ -73,6 +95,7 @@ class DotButton(QWidget):
         self._row_hovered = False   # 整行悬停;完成行靠它恢复亮度
         self._completed = False
         self._attention = False
+        self._openable = False
         self._normal_color = QColor("#55555f")
         self._accent_color = QColor("#5ea0ff")
         self._pressed = False
@@ -111,6 +134,18 @@ class DotButton(QWidget):
         self._sync_tooltip()
         self.update()
 
+    def set_openable(self, openable):
+        """可打开的行:圆点默认画小旗子(颜色仍用普通圆圈的颜色)。
+
+        旗子只是"这行有东西可打开"的提示,点击圆点仍按
+        完成 → 关注 → 空 的顺序轮换。
+        """
+        openable = bool(openable)
+        if openable == self._openable:
+            return
+        self._openable = openable
+        self.update()
+
     def set_row_hovered(self, hovered):
         hovered = bool(hovered)
         if hovered == self._row_hovered:
@@ -143,24 +178,23 @@ class DotButton(QWidget):
             p.drawLine(QPointF(cx - 1.0, cy + 3.2), QPointF(cx + 4.2, cy - 3.0))
             p.end()
             return
-        if self._attention:
-            # 关注态:灰色空心圈 + 小旗子(flagged 的通用符号)。轻提示,
-            # 颜色与普通圆圈一致,不抢未完成项的视觉重量。
-            p.setPen(QPen(self._normal_color, 1.5))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(r)
+        if self._attention or self._openable:
+            # 关注态与可打开的行都只画一面小旗,不套圆圈:两者都是轻提示,
+            # 颜色沿用普通圆圈的图标色,靠文字样式区分(关注=变淡,
+            # 可打开=强调色+下划线),不额外抢未完成项的视觉重量。
             cx, cy = self.width() / 2, self.height() / 2
-            pole_x = cx - 2.2
-            pen = QPen(self._normal_color, 1.4)
+            pole_x = cx - 3.2
+            top = cy - 4.6
+            pen = QPen(self._normal_color, 1.5)
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
-            p.drawLine(QPointF(pole_x, cy - 3.6), QPointF(pole_x, cy + 3.6))
+            p.drawLine(QPointF(pole_x, top), QPointF(pole_x, cy + 4.2))
             p.setPen(Qt.NoPen)
             p.setBrush(self._normal_color)
             p.drawPolygon(QPolygonF([
-                QPointF(pole_x, cy - 3.6),
-                QPointF(cx + 3.2, cy - 1.9),
-                QPointF(pole_x, cy - 0.2),
+                QPointF(pole_x, top),
+                QPointF(cx + 4.6, top + 2.6),
+                QPointF(pole_x, top + 4.2),
             ]))
             p.end()
             return
@@ -364,10 +398,10 @@ class PlusButton(QWidget):
 
 
 class StarButton(QWidget):
-    """行尾星标:点击切换重要标记。
+    """文字行内的星标:点击切换重要标记。
 
-    顶层行常驻 16px 占位;平时只在悬停整行或已标星时绘制。已完成/锁定
-    的行也照常显示(锁定只读),方便回看哪些任务标过星。
+    占位常驻(不引起布局跳动),但平时不画;悬停整行时画出空心星,
+    已标星则常驻金色实心。已完成/锁定的行同规则(锁定只读)。
     """
 
     clicked = Signal()
@@ -484,6 +518,89 @@ class StarButton(QWidget):
             and self._available
             and self._clickable
         ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class OpenButton(QWidget):
+    """行尾的打开符号:任务是一条存在的本机路径时出现,点击用系统默认方式打开。"""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._available = False
+        self._hovered = False
+        self._color = QColor("#8e9099")
+        self._accent_color = QColor("#5ea0ff")
+        self.setToolTip(t("task.open"))
+        self.setVisible(False)
+        self.setMouseTracking(True)
+
+    def set_theme(self, theme: Theme):
+        self._color = theme.icon_color
+        self._accent_color = theme.accent_color
+        self.update()
+
+    def set_available(self, available):
+        available = bool(available)
+        if available == self._available:
+            return
+        self._available = available
+        if not available:
+            self._hovered = False
+        self.setVisible(available)
+        self.setCursor(
+            QCursor(Qt.PointingHandCursor if available else Qt.ArrowCursor))
+        self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        if not self._available:
+            return
+        color = self._accent_color if self._hovered else self._color
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(color, 1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.translate(self.width() / 2, self.height() / 2)
+        p.rotate(-45)
+        # 锁链:两节链环互扣。前环整段连续;后环在前环描边穿过的地方
+        # 断开,看起来像从环里穿过去,而不是两个并排相切的圈。
+        back = QPainterPath()
+        back.addRoundedRect(QRectF(-6.4, -2.2, 7.6, 4.4), 2.2, 2.2)
+        front = QPainterPath()
+        front.addRoundedRect(QRectF(-1.2, -2.2, 7.6, 4.4), 2.2, 2.2)
+        stroker = QPainterPathStroker()
+        stroker.setWidth(2.4)
+        band = stroker.createStroke(front)
+        outside = QPainterPath()
+        outside.addRect(QRectF(-10, -10, 20, 20))
+        p.save()
+        p.setClipPath(outside.subtracted(band), Qt.IntersectClip)
+        p.drawPath(back)
+        p.restore()
+        p.drawPath(front)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._available:
             self.clicked.emit()
             event.accept()
             return
@@ -608,6 +725,7 @@ class TaskItem(QWidget):
         self._completed = bool(task.completed)
         self._attention = bool(task.attention) and not self._completed
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
+        self._open_path = None     # 整条文本是本机存在的路径时,为可打开的行
         self._hovered = False
         self._level = task.level          # 0 = 顶层,1 = 子项
         self._has_children = False
@@ -675,7 +793,27 @@ class TaskItem(QWidget):
 
         self.edit = None  # 懒创建,见 _ensure_edit()
 
-        self.stack.addWidget(self.label)
+        # 打开符号:整条文本是本机存在的路径时,紧跟文字末尾出现
+        self.open_btn = OpenButton()
+        self.open_btn.clicked.connect(self._on_open_clicked)
+
+        # 展示页:文字 + 星标 + 打开符号 + 行尾余量。文字行内有图标时,
+        # 文字按内容宽度靠左排(放不下时照常换行),余量由拉伸项吃掉,
+        # 图标才能贴着文字末尾而不是飘到行尾。
+        text_page = QWidget()
+        text_row = QHBoxLayout(text_page)
+        text_row.setContentsMargins(0, 0, 0, 0)
+        text_row.setSpacing(OPEN_GAP)
+        # 标签拿拉伸因子:QLabel 自动换行时自报的 sizeHint 宽度偏窄(排版取
+        # 平衡宽度),没有拉伸因子布局会按那个窄宽度排,行高就按错误宽度算。
+        text_row.addWidget(self.label, 1)
+        text_row.addWidget(self.open_btn)
+        self._row_spacer = QSpacerItem(
+            0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        text_row.addItem(self._row_spacer)
+        self._text_row = text_row
+
+        self.stack.addWidget(text_page)
         self.stack.setCurrentIndex(self._LABEL_PAGE)
         lay.addWidget(self.stack, 1)
 
@@ -689,17 +827,18 @@ class TaskItem(QWidget):
         self.plus.clicked.connect(lambda: self.subtask_requested.emit(self.task.id))
         lay.addWidget(self.plus)
 
-        # 行尾星标:行尾三格的最后一格(最右),点击切换重要标记;
-        # 贴在最右边缘,星标列天然不和加号/箭头的显隐互相牵动。
+        # 星标:紧跟在文字(和打开符号)后面,和文字一起按内容宽度靠左排;
+        # 子项行不占位。已完成/锁定行照常显示,锁定时只读。
         self.star = StarButton()
         self.star.set_starred(bool(task.starred))
         self.star.clicked.connect(self._on_star_clicked)
-        lay.addWidget(self.star)
+        self._text_row.insertWidget(1, self.star)
 
         self._apply_text_style()
         self._sync_plus()   # 子项建出来就没有下一层,先按初始层级定好占位
         self._sync_star()
         self._sync_chev()
+        self._sync_open()
 
     # ---- 隐藏文本(隐私模式) ----
     def _display_text(self):
@@ -711,7 +850,7 @@ class TaskItem(QWidget):
     def set_text_hidden(self, hidden):
         self._text_hidden = hidden
         self.label.setText(self._display_text())
-        self._schedule_fit_height()
+        self._sync_open()
 
     # ---- 层级(父项 / 子项)----
     @property
@@ -745,6 +884,7 @@ class TaskItem(QWidget):
         self._sync_plus()
         self._sync_star()
         self._sync_chev()
+        self._sync_open()
         # 缩进、箭头、加号都会改变文字可用宽度,必须重新按宽度算一次行高:
         # 否则"刚变成父项"那一下箭头挤掉 26px,长文本会被裁掉最后一行。
         self._schedule_fit_height()
@@ -805,8 +945,9 @@ class TaskItem(QWidget):
         )
 
     def _sync_star(self):
-        """星标对顶层行常驻展示(已完成/锁定的行也能看到),锁定时只读。"""
-        available = self._level == 0
+        """星标只给普通文本的顶层行:链接行整行就是打开入口,不叠加星标;
+        已完成/锁定的行照常展示,锁定时只读。"""
+        available = self._level == 0 and not self._open_path
         self.star.set_available(available)
         self.star.set_clickable(available and not self._locked)
         self.star.set_active(available and self._hovered)
@@ -817,15 +958,54 @@ class TaskItem(QWidget):
         self.star.set_starred(self.task.starred)
         self.star_toggled.emit(self.task.id, self.task.starred)
 
+    def _sync_open(self):
+        """任务整条文本是一条存在的本机路径时,行尾给出打开符号。
+
+        隐私模式只展示掩码,不暴露路径,也不给入口;锁定态只读编辑,
+        但打开不改变任务,仍可点击。
+        """
+        self._open_path = (
+            None if self._text_hidden else local_path_target(self.task.text)
+        )
+        openable = bool(self._open_path)
+        self.open_btn.set_available(openable)
+        self.dot.set_openable(openable)
+        self._sync_star()   # 链接行不叠加星标,可用性跟着可打开状态走
+        # 文字行里有行内图标(顶层行的星标 / 可打开的符号)时,文字按内容
+        # 宽度靠左排,余量留给行尾;普通行文字重新用满整行。
+        inline = openable or self._level == 0
+        self._row_spacer.changeSize(
+            0, 0,
+            QSizePolicy.Expanding if inline else QSizePolicy.Fixed,
+            QSizePolicy.Minimum,
+        )
+        if not inline:
+            self.label.setMinimumWidth(0)
+            self.label.setMaximumWidth(16777215)
+        self._text_row.invalidate()
+        self._apply_text_style()
+        self._apply_label_weight()
+        self._schedule_fit_height()
+
+    def _on_open_clicked(self):
+        if not self._open_path:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self._open_path))
+
     def _apply_text_style(self):
         """完成/关注行统一降透明度,和普通未完成行拉开辨识度。
 
-        降透明度基于主题文字色计算。
+        降透明度基于主题文字色计算;可打开的行用强调色,示意"能点开"。
         """
         if self._completed or self._attention:
             base = QColor(self._text_color)
             self.label.setStyleSheet(
                 f"color: rgba({base.red()},{base.green()},{base.blue()},120);"
+            )
+        elif self._open_path:
+            accent = QColor(self._accent_color)
+            self.label.setStyleSheet(
+                f"color: rgba({accent.red()},{accent.green()},{accent.blue()},235);"
             )
         else:
             self.label.setStyleSheet("")
@@ -835,9 +1015,12 @@ class TaskItem(QWidget):
         font.setPixelSize(self._font_size)
         if self._has_children:
             font.setWeight(QFont.DemiBold)
+        font.setUnderline(bool(self._open_path))
         self.label.setFont(font)
         if self.edit is not None:
-            self.edit.setFont(font)
+            edit_font = QFont(font)
+            edit_font.setUnderline(False)  # 编辑框里不要链接观感
+            self.edit.setFont(edit_font)
 
     # ---- 分隔线 + 悬停 ----
     def _highlight_rect(self):
@@ -920,6 +1103,7 @@ class TaskItem(QWidget):
         self.chev.set_theme(theme)
         self.plus.set_theme(theme)
         self.star.set_theme(theme)
+        self.open_btn.set_theme(theme)
         self._apply_text_style()   # 完成行的淡色按新主题文字色重算
         self._apply_label_weight()
         self._schedule_fit_height()
@@ -981,6 +1165,7 @@ class TaskItem(QWidget):
         elif text != self.task.text:
             self.task.text = text
             self.label.setText(self._display_text())
+            self._sync_open()
             self._exit_edit()
             self.text_changed.emit(self.task.id, text)
         else:
@@ -997,11 +1182,11 @@ class TaskItem(QWidget):
         self._schedule_fit_height()
 
     def _side_space(self):
-        """行首把手/圆点与行尾星标/加号/箭头的横向占用。
+        """行首把手/圆点、行尾加号/箭头与文字行内图标的横向占用。
 
         用状态位而非 isVisible() 判断:窗口还没显示时子控件的 isVisible()
-        一律为 False,会让行高算少、文本被裁。顶层行尾三个槽位常驻,
-        子项行不占。
+        一律为 False,会让行高算少、文本被裁。顶层行尾只剩加号和箭头;
+        星标与打开符号在文字行内,紧跟文字。
         """
         if self._locked:
             # 锁定时把手隐藏,但圆点与行尾槽位保留,仍占位
@@ -1012,15 +1197,39 @@ class TaskItem(QWidget):
         if self._level == 0:
             spacing = self._layout.spacing()
             space += sum(
-                w.width() + spacing for w in (self.star, self.plus, self.chev)
+                w.width() + spacing for w in (self.plus, self.chev)
             )
+            if not self._open_path:
+                # 行内星标两侧各有一段布局间距。占位常驻、只是平时不绘制,
+                # 悬停时星标出现不会把文字挤动。
+                space += self.star.width() + 2 * OPEN_GAP
+        if self._open_path:
+            space += self.open_btn.width() + 2 * OPEN_GAP
         return space
 
     def _fit_label_height(self):
-        """展示态按当前宽度换行，避免缩窄窗口时裁掉任务文本。"""
+        """展示态按当前宽度换行，避免缩窄窗口时裁掉任务文本。
+
+        文字行内跟着星标/打开符号的行把文字宽度钉在内容宽度上,多余空白
+        留在行尾;文字变窄后行高也要按新宽度重算。
+        """
         m = self._layout.contentsMargins()
         w = self.width() - m.left() - m.right() - self._side_space()
         text_width = max(w, 40)
+        if self._open_path or self._level == 0:
+            natural = (
+                self.label.fontMetrics().horizontalAdvance(self.task.text) + 4
+            )
+            # 用上限而不是 setFixedWidth:固定宽度会给整行一个硬下限,
+            # 窗口收窄时长文本不能再重新换行。上限 + Preferred 让布局
+            # 先按内容宽度摆放,放不下时照常缩到可用宽度换行。
+            self.label.setMinimumWidth(0)
+            self.label.setMaximumWidth(max(40, min(natural, text_width)))
+            self.label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        else:
+            self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            self.label.setMinimumWidth(0)
+            self.label.setMaximumWidth(16777215)
         # 重置高度约束(setFixedHeight 会污染 heightForWidth 的返回值!)
         self.label.setMinimumHeight(0)
         self.label.setMaximumHeight(16777215)
@@ -1032,6 +1241,9 @@ class TaskItem(QWidget):
         self.label.setFixedHeight(label_h)
         self.stack.setFixedHeight(label_h)
         self.setFixedHeight(row_h)
+        # 文字宽度是按内容改的,父布局要立刻重排,否则图标还停在旧位置
+        self._text_row.invalidate()
+        self._text_row.activate()
         self.updateGeometry()
 
     def _fit_edit_height(self):

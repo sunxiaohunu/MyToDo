@@ -1036,13 +1036,40 @@ def test_plus_button_hidden_for_children_and_when_locked(app):
         assert w._active_items[parent.id].chev.isVisible() is True
 
 
-def test_trailing_icon_slots_keep_star_column_aligned(app):
-    """未完成/已完成/父项/锁定行的星标 x 一致:行尾槽位不随显隐漂移。"""
+def test_new_task_placed_after_pending_before_completed(app):
+    """新增条目落在未完成条目末尾,已完成的仍在它下面。"""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        store = TaskStore(root / "tasks.json")
+        first = store.add("第一")
+        done = store.add("已完成")
+        w = MainWindow(store, settings_path=root / "settings.json")
+        w.show()
+        app.processEvents()
+        w.on_complete(done.id)
+        app.processEvents()
+
+        w.add_task()
+        app.processEvents()
+        new_item = list(w._active_items.values())[-1]
+        new_item.start_edit()
+        new_item.edit.setPlainText("新任务")
+        new_item._on_editing_finished()
+        app.processEvents()
+
+        expected = [first.id, new_item.task.id, done.id]
+        assert [t.id for t in store.ordered_active(True)] == expected
+        assert [row.task.id for row in w._ordered_task_items()] == expected
+        w.close()
+
+
+def test_star_hugs_text_on_every_state(app):
+    """星标紧跟文字(间距同普通行内元素);完成/锁定后位置不变,子项没有。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
         parent = store.add("父")
-        store.add("子", parent_id=parent.id)
+        child = store.add("子", parent_id=parent.id)
         plain = store.add("普通")
         done = store.add("完成")
         AppSettings().save(root / "settings.json")
@@ -1052,22 +1079,34 @@ def test_trailing_icon_slots_keep_star_column_aligned(app):
         w.on_complete(done.id)
         app.processEvents()
 
-        def star_x(task):
+        from sticky_tasks.task_item import OPEN_GAP
+
+        def star_gap(task):
             item = w._active_items[task.id]
-            return item.star.mapTo(w, QPoint(0, 0)).x()
+            return item.star.x() - (item.label.x() + item.label.width())
 
-        xs = {star_x(parent), star_x(plain), star_x(done)}
-        assert len(xs) == 1
-        x = star_x(done)
+        for task in (parent, plain, done):
+            item = w._active_items[task.id]
+            assert item.star.isVisible()
+            assert star_gap(task) == OPEN_GAP
+            # 星标排在文字行内、打开符号之前,不是行尾槽位
+            assert (
+                item._text_row.indexOf(item.label) + 1
+                == item._text_row.indexOf(item.star)
+            )
+            assert item.star.x() < item._text_row.geometry().width() // 2
 
+        assert w._active_items[child.id].star.isVisible() is False
+
+        gap = star_gap(plain)
         w.set_locked(True)
         app.processEvents()
-        assert star_x(done) == x
+        assert star_gap(done) == gap
         w.close()
 
 
 def test_star_button_toggles_and_persists(app):
-    """星标在行尾最后一格(箭头右边);点击切换并落盘,重启保留。"""
+    """星标紧跟文字;点击切换并落盘,重启保留。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
@@ -1077,8 +1116,14 @@ def test_star_button_toggles_and_persists(app):
         app.processEvents()
 
         item = w._active_items[task.id]
-        assert item._layout.indexOf(item.chev) + 1 == item._layout.indexOf(item.plus)
-        assert item._layout.indexOf(item.plus) + 1 == item._layout.indexOf(item.star)
+        assert (
+            item._text_row.indexOf(item.label) + 1
+            == item._text_row.indexOf(item.star)
+        )
+        assert (
+            item._text_row.indexOf(item.star) + 1
+            == item._text_row.indexOf(item.open_btn)
+        )
         assert item.star.starred() is False
         assert item.star.isVisible()
         assert item.star.toolTip() == "标为星标"
@@ -2331,4 +2376,197 @@ def test_dot_cycles_circle_check_attention(app, tmp_path):
     assert current.attention is False
     assert current.completed is False
     assert dot._attention is False
+    w.close()
+
+
+def test_attention_dot_is_ringless_flag_like_link_dot(app):
+    """关注态与链接行共用"只有小旗、不套圆圈"的画法。"""
+    from PySide6.QtGui import QImage
+    from sticky_tasks.task_item import DotButton
+
+    def render(dot):
+        img = QImage(dot.size(), QImage.Format_ARGB32)
+        img.fill(0)
+        dot.render(img, QPoint(0, 0))
+        return img
+
+    attention = DotButton()
+    attention.set_attention(True)
+    openable = DotButton()
+    openable.set_openable(True)
+
+    assert render(attention) == render(openable)
+
+
+# ---- 本机路径的打开符号 ----
+
+def _path_window(root, text, monkeypatch):
+    from sticky_tasks import task_item as ti
+
+    opened = []
+
+    class FakeDesktop:
+        @staticmethod
+        def openUrl(url):
+            opened.append(url)
+
+    monkeypatch.setattr(ti, "QDesktopServices", FakeDesktop)
+    store = TaskStore(root / "tasks.json")
+    task = store.add(text)
+    w = MainWindow(store, settings_path=root / "settings.json")
+    w.show()
+    QApplication.processEvents()
+    return store, w, task, opened
+
+
+def test_local_path_target_accepts_only_existing_absolute_paths(tmp_path):
+    from sticky_tasks.task_item import local_path_target
+
+    target = tmp_path / "note.txt"
+    target.write_text("hi", encoding="utf-8")
+    assert local_path_target(str(target)) == str(target)
+    assert local_path_target(f"  {tmp_path}  ") == str(tmp_path)
+    assert local_path_target(str(tmp_path / "missing.txt")) is None
+    assert local_path_target("note.txt") is None
+    assert local_path_target("https://example.com/a") is None
+    assert local_path_target("C:\\不存在\\的文件.txt") is None
+    assert local_path_target(f"{target}\n{target}") is None
+    assert local_path_target("") is None
+
+
+def test_short_path_text_starts_at_row_left_and_icon_hugs(app, monkeypatch, tmp_path):
+    """短路径行:文字从行首开始,链接紧跟文字,余量全部留在行尾。
+
+    回归点:曾用 maxWidth 收窄文字,横向布局把省下的空白分摊给标签/图标,
+    短路径的文字被整体右推、链接飘到行尾。
+    """
+    from sticky_tasks import task_item as ti
+    from sticky_tasks.task_item import OPEN_GAP
+
+    monkeypatch.setattr(ti, "local_path_target", lambda text: text or None)
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("C:\\x")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.resize(380, 460)
+    w.show()
+    for _ in range(3):
+        app.processEvents()
+
+    item = w._active_items[task.id]
+    assert item.open_btn.isVisible()
+    assert item.label.geometry().x() == 0
+    assert item.open_btn.geometry().left() == item.label.width() + OPEN_GAP
+    natural = item.label.fontMetrics().horizontalAdvance(item.task.text) + 4
+    assert item.label.width() <= natural
+    w.close()
+
+
+def test_path_task_gets_open_button_and_click_opens(app, monkeypatch, tmp_path):
+    target = tmp_path / "report.md"
+    target.write_text("# hi", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+    assert item._open_path == str(target)
+    assert item.open_btn.isVisible()
+    # 可打开的行圆点默认换成小旗子
+    assert item.dot._openable is True
+    # 图标贴着路径:和文字右缘只隔布局间距
+    gap = item.open_btn.geometry().left() - (
+        item.label.geometry().left() + item.label.geometry().width())
+    assert 0 <= gap <= 10
+    # 可打开的行有链接观感:下划线 + 强调色
+    assert item.label.font().underline()
+    assert "rgba(" in item.label.styleSheet()
+
+    QTest.mouseClick(item.open_btn, Qt.LeftButton)
+    assert [Path(u.toLocalFile()) for u in opened] == [target]
+    w.close()
+
+
+def test_plain_text_task_has_no_open_button(app, monkeypatch, tmp_path):
+    store, w, task, opened = _path_window(tmp_path, "买牛奶", monkeypatch)
+    item = w._active_items[task.id]
+    assert item._open_path is None
+    assert not item.open_btn.isVisible()
+    assert item.dot._openable is False
+    assert not item.label.font().underline()
+    w.close()
+
+
+def test_privacy_mode_hides_open_button(app, monkeypatch, tmp_path):
+    target = tmp_path / "secret.txt"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+    assert item.open_btn.isVisible()
+
+    w.set_text_hidden(True)
+    app.processEvents()
+    assert item._open_path is None
+    assert item.dot._openable is False
+    assert not item.open_btn.isVisible()
+    assert not item.label.font().underline()
+
+    w.set_text_hidden(False)
+    app.processEvents()
+    assert item.open_btn.isVisible()
+    w.close()
+
+
+def test_locked_path_task_keeps_open_button_clickable(app, monkeypatch, tmp_path):
+    target = tmp_path / "locked.txt"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+    w.set_locked(True)
+    app.processEvents()
+    assert item.open_btn.isVisible()
+
+    QTest.mouseClick(item.open_btn, Qt.LeftButton)
+    assert [Path(u.toLocalFile()) for u in opened] == [target]
+    w.close()
+
+
+def test_editing_text_into_path_shows_open_button(app, monkeypatch, tmp_path):
+    target = tmp_path / "edited.txt"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, "买牛奶", monkeypatch)
+    item = w._active_items[task.id]
+    assert not item.open_btn.isVisible()
+
+    item.start_edit()
+    item.edit.setPlainText(str(target))
+    item._on_editing_finished()
+    app.processEvents()
+    assert item.open_btn.isVisible()
+    w.close()
+
+
+def test_path_row_has_no_star(app, monkeypatch, tmp_path):
+    """链接行整行是打开入口,不显示星标;文字改成路径后星标也让位。"""
+    from sticky_tasks import task_item as ti
+
+    monkeypatch.setattr(
+        ti, "local_path_target",
+        lambda text: text if text and text.startswith("D:") else None,
+    )
+    store = TaskStore(tmp_path / "tasks.json")
+    path_task = store.add("D:\\资料")
+    plain = store.add("普通任务")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+
+    path_item = w._active_items[path_task.id]
+    assert path_item.open_btn.isVisible()
+    assert path_item.star.isVisible() is False
+    assert w._active_items[plain.id].star.isVisible() is True
+
+    plain_item = w._active_items[plain.id]
+    plain_item.start_edit()
+    plain_item.edit.setPlainText("D:\\资料2")
+    plain_item._on_editing_finished()
+    app.processEvents()
+    assert plain_item.star.isVisible() is False
+    assert plain_item.open_btn.isVisible()
     w.close()

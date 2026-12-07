@@ -81,19 +81,18 @@ def test_apply_tree_layout_persists_and_preserves_history_slots(tmp_path):
     path = tmp_path / "tasks.json"
     store = TaskStore(path)
     first = store.add("第一")
-    completed = store.add("已完成")
     second = store.add("第二")
     third = store.add("第三")
-    store.complete(completed.id)
+    store.complete(second.id)
 
     assert store.apply_tree_layout([
-        (third.id, 0), (first.id, 0), (second.id, 0),
+        (third.id, 0), (first.id, 0),
     ]) is True
-    # 历史任务在原位置占位,活跃任务按新顺序填进剩下的槽位
-    assert [task.id for task in store.tasks] == [third.id, completed.id, first.id, second.id]
+    # 已完成任务在原物理位置占位,活跃任务按新顺序填进剩下的槽位
+    assert [task.id for task in store.tasks] == [third.id, second.id, first.id]
 
     loaded = TaskStore(path)
-    assert [task.id for task in loaded.active_tasks()] == [third.id, first.id, second.id]
+    assert [task.id for task in loaded.active_tasks()] == [third.id, first.id]
 
 
 def test_delete(tmp_path):
@@ -165,6 +164,49 @@ def test_empty_text_allowed(tmp_path):
     t = store.add("")
     assert t.text == ""
     assert store.get(t.id) is not None  # 空文本任务可以存在(UI 层负责删除)
+
+
+def test_add_places_top_task_after_pending_before_completed(tmp_path):
+    """新增顶层任务排在未完成任务的末尾,已完成的仍在它下面。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    first = store.add("第一")
+    done = store.add("已完成")
+    store.complete(done.id)
+
+    latest = store.add("最新")
+
+    assert [t.id for t in store.tasks] == [first.id, latest.id, done.id]
+    assert [t.id for t in store.active_tasks(include_completed=True)] == [
+        first.id, latest.id, done.id,
+    ]
+
+
+def test_add_appends_when_page_has_no_pending_task(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    done = store.add("已完成")
+    store.complete(done.id)
+
+    latest = store.add("最新")
+
+    assert [t.id for t in store.tasks] == [done.id, latest.id]
+
+
+def test_add_inserts_after_pending_children_group(tmp_path):
+    """插在最后一个未完成任务之后,连同它的子项整组让开。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    parent = store.add("父")
+    child = store.add("子", parent_id=parent.id)
+    done = store.add("已完成")
+    store.complete(done.id)
+
+    latest = store.add("最新")
+
+    assert [t.id for t in store.tasks] == [
+        parent.id, child.id, latest.id, done.id,
+    ]
+    assert [t.id for t in store.ordered_active(True)] == [
+        parent.id, child.id, latest.id, done.id,
+    ]
 
 
 def test_load_missing_file_is_empty(tmp_path):

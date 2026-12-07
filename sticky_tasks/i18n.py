@@ -88,6 +88,7 @@ _TRANSLATIONS = {
         # ---- 任务项 ----
         "task.mark_done": "标记为完成",
         "task.restore": "撤销完成",
+        "task.open": "打开",
         "task.attention": "标记为需关注",
         "task.clear_attention": "取消关注",
         "task.drag_handle": "拖动排序",
@@ -174,6 +175,7 @@ _TRANSLATIONS = {
         # ---- Task item ----
         "task.mark_done": "Mark as done",
         "task.restore": "Mark as not done",
+        "task.open": "Open",
         "task.attention": "Flag for attention",
         "task.clear_attention": "Clear attention flag",
         "task.drag_handle": "Drag to reorder",
