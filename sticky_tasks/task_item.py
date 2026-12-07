@@ -108,7 +108,9 @@ class DotButton(QWidget):
         self.update()
 
     def _sync_tooltip(self):
-        if self._completed:
+        if self._openable:
+            self.setToolTip("")   # 链接行的圆点只作提示,不响应点击
+        elif self._completed:
             self.setToolTip(t("task.restore"))
         elif self._attention:
             self.setToolTip(t("task.clear_attention"))
@@ -137,13 +139,16 @@ class DotButton(QWidget):
     def set_openable(self, openable):
         """可打开的行:圆点默认画小旗子(颜色仍用普通圆圈的颜色)。
 
-        旗子只是"这行有东西可打开"的提示,点击圆点仍按
-        完成 → 关注 → 空 的顺序轮换。
+        旗子只是"这行有东西可打开"的提示,不能手动改状态,所以指针和
+        提示都按不可点击处理。
         """
         openable = bool(openable)
         if openable == self._openable:
             return
         self._openable = openable
+        self._sync_tooltip()
+        self.setCursor(QCursor(
+            Qt.ArrowCursor if openable else Qt.PointingHandCursor))
         self.update()
 
     def set_row_hovered(self, hovered):
@@ -924,8 +929,8 @@ class TaskItem(QWidget):
         self._apply_text_style()
 
     def _on_dot_clicked(self):
-        """锁定态只展示完成状态,点击不改变任务。"""
-        if self._locked:
+        """锁定态和链接行只展示状态,点击不改变任务。"""
+        if self._locked or self._open_path:
             return
         self.completed.emit(self.task.id)
 

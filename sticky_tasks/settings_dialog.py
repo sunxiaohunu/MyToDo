@@ -4,23 +4,18 @@
 颜色使用系统选择器，字体直接在设置窗口的下拉框中选择。
 """
 
-import shutil
-import sys
-
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
     QColorDialog, QComboBox, QSlider, QSpinBox, QCompleter,
-    QAbstractSpinBox, QLineEdit, QMessageBox, QProgressDialog,
+    QAbstractSpinBox, QLineEdit, QMessageBox,
     QApplication,
 )
 # 注:QCompleter 仅用其枚举常量配置 combo 内置补全器,不另建实例
-from PySide6.QtCore import Qt, Signal, QEvent, QUrl, QThread
-from PySide6.QtGui import QColor, QCursor, QFontDatabase, QDesktopServices
+from PySide6.QtCore import Qt, Signal, QEvent
+from PySide6.QtGui import QColor, QCursor, QFontDatabase
 
 from . import APP_NAME, APP_VERSION
-from . import app_paths
 from . import dialogs
-from . import updater
 from .app_settings import AppSettings, MIN_BG_OPACITY
 from .i18n import LANG_EN, LANG_ZH, set_language, t
 from .restart import restart_app
@@ -120,42 +115,6 @@ class _NoWheelSlider(QSlider):
 
     def wheelEvent(self, event):
         event.ignore()
-
-
-class _DownloadWorker(QThread):
-    """后台线程下载新版本安装程序,进度/结果通过信号回传主线程。"""
-
-    progress = Signal(int, int)   # (done, total),total 可能为 0
-    finished_ok = Signal(str)     # 下载成功,携带安装程序路径
-    failed = Signal(str)          # 失败原因;取消时发 __cancelled__
-
-    def __init__(self, url, dest_path, parent=None):
-        super().__init__(parent)
-        self._url = url
-        self._dest_path = dest_path
-        self._cancelled = False
-        self.ok = False
-
-    def request_cancel(self):
-        self._cancelled = True
-
-    def run(self):
-        try:
-            updater.download_asset(
-                self._url,
-                self._dest_path,
-                progress_cb=lambda d, t: self.progress.emit(d, t),
-                cancel_check=lambda: self._cancelled,
-            )
-        except updater.UpdateCancelled:
-            self.failed.emit("__cancelled__")
-        except updater.UpdateError as exc:
-            self.failed.emit(str(exc))
-        except Exception as exc:  # 兜底:不让线程静默死亡
-            self.failed.emit(str(exc))
-        else:
-            self.ok = True
-            self.finished_ok.emit(str(self._dest_path))
 
 
 class SettingsWindow(QWidget):
@@ -345,18 +304,10 @@ class SettingsWindow(QWidget):
 
         root.addWidget(self._separator())
 
-        # ---- 版本与检查更新(版本号在上,按钮在下方左对齐) ----
+        # ---- 版本号 ----
         version_label = QLabel(f"{APP_NAME}  v{APP_VERSION}")
         version_label.setStyleSheet("color: #6f6f7a; font-size: 11px;")
         root.addWidget(version_label)
-        update_row = QHBoxLayout()
-        update_btn = QPushButton(t("settings.check_update_btn"))
-        update_btn.setObjectName("actionBtn")
-        update_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        update_btn.clicked.connect(self._check_update)
-        update_row.addWidget(update_btn)
-        update_row.addStretch()
-        root.addLayout(update_row)
 
         self._install_click_blank_clear_focus()
 
@@ -413,122 +364,6 @@ class SettingsWindow(QWidget):
         box2.exec()
         if box2.clickedButton() is restart_btn:
             restart_app()
-
-    # ---- 检查更新 ----
-    def _check_update(self):
-        try:
-            info = updater.check_for_update(APP_VERSION)
-        except updater.UpdateError as exc:
-            dialogs.warning(self, APP_NAME, str(exc))
-            return
-        if info is None:
-            dialogs.information(
-                self, APP_NAME, t("settings.up_to_date", version=APP_VERSION),
-            )
-            return
-        box = dialogs.message_box(self)
-        box.setWindowTitle(APP_NAME)
-        box.setText(
-            t(
-                "settings.new_version",
-                latest=info["version"], current=APP_VERSION,
-            ),
-        )
-        if info["notes"]:
-            box.setInformativeText(info["notes"][:500])
-        # 一键更新仅打包态且拿到附件直链时可用,否则只留前往下载
-        can_auto = getattr(sys, "frozen", False) and bool(info.get("asset_url"))
-        update_btn = None
-        if can_auto:
-            update_btn = box.addButton(
-                t("settings.update_now"), QMessageBox.AcceptRole,
-            )
-        open_btn = box.addButton(t("settings.open_download"), QMessageBox.ActionRole)
-        box.addButton(t("settings.close"), QMessageBox.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is update_btn:
-            self._run_update(info)
-        elif clicked is open_btn and info["url"]:
-            QDesktopServices.openUrl(QUrl(info["url"]))
-
-    # ---- 一键更新 ----
-    def _run_update(self, info):
-        """下载新版本安装程序并交给外部脚本静默安装。"""
-        temp_dir = updater.make_update_dir()
-        setup_path = temp_dir / f"MyToDo-Setup-v{info['version']}.exe"
-        worker = _DownloadWorker(info["asset_url"], setup_path, self)
-        base_label = t("settings.update_downloading", version=info["version"])
-        dlg = QProgressDialog(base_label, t("common.cancel"), 0, 100, self)
-        dlg.setWindowTitle(APP_NAME)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-
-        def _on_progress(done, total):
-            if total > 0:
-                dlg.setMaximum(100)
-                pct = int(done * 100 / total)
-                dlg.setValue(pct)
-                dlg.setLabelText(f"{base_label} {pct}%")
-            else:
-                dlg.setMaximum(0)  # 长度未知:不定量滚动
-                dlg.setLabelText(f"{base_label} {done // 1024} KB")
-
-        state = {"error": "", "cancelled": False}
-
-        def _on_ok(_path):
-            dlg.close()
-
-        def _on_fail(msg):
-            if isinstance(msg, str) and msg == "__cancelled__":
-                state["cancelled"] = True
-            else:
-                state["error"] = msg
-            dlg.close()
-
-        worker.progress.connect(_on_progress)
-        worker.finished_ok.connect(_on_ok)
-        worker.failed.connect(_on_fail)
-        dlg.canceled.connect(worker.request_cancel)
-        worker.start()
-        dlg.exec()
-        worker.wait()
-
-        if state["cancelled"]:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            return
-        if state["error"] or not worker.ok:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            self._update_failed_fallback(info, state["error"])
-            return
-        try:
-            updater.prepare_and_launch_update(
-                setup_path, app_paths.software_dir(),
-            )
-        except updater.UpdateError as exc:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            self._update_failed_fallback(info, str(exc))
-            return
-        # 脚本已接管:退出后由它静默安装并重启程序
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
-
-    def _update_failed_fallback(self, info, reason):
-        """自动更新失败时提示原因,并引导前往下载页手动更新。"""
-        box = dialogs.message_box(self)
-        box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle(APP_NAME)
-        box.setText(t("settings.update_failed"))
-        if reason:
-            box.setInformativeText(str(reason))
-        open_btn = box.addButton(t("settings.open_download"), QMessageBox.AcceptRole)
-        box.addButton(t("settings.close"), QMessageBox.RejectRole)
-        box.exec()
-        if box.clickedButton() is open_btn and info.get("url"):
-            QDesktopServices.openUrl(QUrl(info["url"]))
 
     # ---- 工具 ----
     def _separator(self):

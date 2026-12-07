@@ -70,7 +70,7 @@ python main.py
 1. [下载 Windows 版](https://github.com/JinmyYang/MyToDo/releases/latest) 的 `MyToDo-Setup-v*.exe` 安装包
 2. 双击安装包按向导安装（仅当前用户，不需要管理员权限）
 3. 从开始菜单或桌面快捷方式启动，任务数据保存在 `%APPDATA%\MyToDo`
-4. 软件内「设置 → 检查更新」可一键更新；卸载走「设置 → 应用」，卸载时可选是否删除数据
+4. 卸载走「设置 → 应用」，卸载时可选是否删除数据
 
 ## 测试
 
@@ -111,7 +111,6 @@ project0711/
 │   ├── json_io.py           # 原子文件写入
 │   ├── markdown_io.py       # 多页任务清单 ↔ 单个 Markdown 文件导出/加载
 │   ├── app_settings.py      # 外观设置模型与主题派生
-│   ├── updater.py           # 检查更新(GitHub Releases API)
 │   ├── task_item.py         # 任务项 widget(圆点 + 可编辑文本 + 折叠箭头)
 │   ├── history_window.py    # 历史任务批量管理窗口
 │   ├── settings_dialog.py   # 外观设置窗口
@@ -119,7 +118,6 @@ project0711/
 └── tests/
     ├── test_app_settings.py # 外观设置测试
     ├── test_task_store.py   # 数据层单测
-    ├── test_updater.py      # 检查更新测试
     └── test_gui_smoke.py    # GUI 冒烟测试
 ```
 

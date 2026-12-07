@@ -1036,6 +1036,32 @@ def test_plus_button_hidden_for_children_and_when_locked(app):
         assert w._active_items[parent.id].chev.isVisible() is True
 
 
+def test_path_row_dot_is_read_only(app, monkeypatch, tmp_path):
+    """链接行的圆点只作提示,点击不切换完成/关注,也不给可点击提示。"""
+    from sticky_tasks import task_item as ti
+
+    monkeypatch.setattr(
+        ti, "local_path_target",
+        lambda text: text if text and text.startswith("D:") else None,
+    )
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("D:\\资料")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+
+    item = w._active_items[task.id]
+    QTest.mouseClick(item.dot, Qt.LeftButton)
+    app.processEvents()
+    current = store.get(task.id)
+    assert current.completed is False
+    assert current.attention is False
+    assert item.dot._openable is True
+    assert item.dot.toolTip() == ""
+    assert item.dot.cursor().shape() == Qt.ArrowCursor
+    w.close()
+
+
 def test_new_task_placed_after_pending_before_completed(app):
     """新增条目落在未完成条目末尾,已完成的仍在它下面。"""
     with tempfile.TemporaryDirectory() as d:

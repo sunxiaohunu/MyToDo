@@ -20,7 +20,6 @@ project0711 — **MyToDo**，一个**桌面任务便签软件**(本地运行,Win
 - 右下角可把所有页的任务导出进同一个带导出日期的 Markdown 文件(可自选位置),页标题为「第 N 页」;也能从 Markdown 文件整体加载并还原页结构
 - 锁定模式隐藏编辑控件,避免误操作;时钟与完成状态圆点保留显示
 - 数据持久化到 JSON,关掉重开任务还在(不过夜刷新)
-- 设置窗口内可检查更新(对接 GitHub Releases,仓库地址待发布时填写)
 - 不需要用户管理、不需要每日重置
 
 - **状态**: 开发中
@@ -49,7 +48,6 @@ project0711/
 │   ├── __init__.py          # APP_NAME / APP_VERSION
 │   ├── app_paths.py         # 数据/日志等路径解析
 │   ├── app_settings.py      # 外观设置模型与主题派生
-│   ├── updater.py           # 检查更新(GitHub Releases API,仓库地址待填)
 │   ├── task_store.py        # 数据层:Task / TaskStore(增删、完成、恢复、层级、多页、JSON 持久化)
 │   ├── json_io.py           # 原子文件写入
 │   ├── task_item.py         # UI:单个任务项(圆点 + 可编辑文本 + 缩进/折叠箭头 + 星标)
@@ -59,7 +57,6 @@ project0711/
 └── tests/
     ├── test_app_paths.py    # 路径解析测试
     ├── test_app_settings.py # 外观设置测试
-    ├── test_updater.py      # 检查更新测试
     ├── test_task_store.py   # 数据层单元测试
     └── test_gui_smoke.py    # GUI 冒烟测试(offscreen 平台)
 ```
