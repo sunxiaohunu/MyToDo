@@ -137,14 +137,12 @@ class DotButton(QWidget):
         self._attention = False
         self._openable = False
         self._normal_color = QColor("#55555f")
-        self._accent_color = QColor("#5ea0ff")
         self._pressed = False
         self.setMouseTracking(True)
         self._sync_tooltip()
 
     def set_theme(self, theme: Theme):
         self._normal_color = theme.icon_color
-        self._accent_color = theme.accent_color
         self.update()
 
     def _sync_tooltip(self):
@@ -243,22 +241,9 @@ class DotButton(QWidget):
             ]))
             p.end()
             return
-        if self._hovered:
-            p.setPen(QPen(self._accent_color, 1.8))
-            acc = self._accent_color
-            p.setBrush(QColor(acc.red(), acc.green(), acc.blue(), 42))
-        else:
-            p.setPen(QPen(self._normal_color, 1.5))
-            p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(self._normal_color, 1.5))
+        p.setBrush(Qt.NoBrush)
         p.drawEllipse(r)
-        if self._hovered:
-            pen = QPen(self._accent_color, 1.6)
-            pen.setCapStyle(Qt.RoundCap)
-            pen.setJoinStyle(Qt.RoundJoin)
-            p.setPen(pen)
-            cx, cy = self.width() / 2, self.height() / 2
-            p.drawLine(QPointF(cx - 3.2, cy + 0.2), QPointF(cx - 0.8, cy + 2.6))
-            p.drawLine(QPointF(cx - 0.8, cy + 2.6), QPointF(cx + 3.4, cy - 2.2))
         p.end()
 
     def enterEvent(self, event):
