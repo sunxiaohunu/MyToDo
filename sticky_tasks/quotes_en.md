@@ -1,0 +1,109 @@
+# Daily Quotes (English)
+
+> One quote per line, format `text — author`; blank lines, lines starting with # and note lines starting with > are ignored. Restart the app after editing.
+
+- Well begun is half done. — Aristotle
+- The unexamined life is not worth living. — Socrates
+- I know that I know nothing. — Socrates
+- Know thyself. — Delphic maxim
+- Nothing in excess. — Delphic maxim
+- Fortune favors the bold. — Latin proverb
+- Carpe diem — seize the day. — Horace
+- A journey of a thousand miles begins with a single step. — Lao Tzu
+- Fall seven times, stand up eight. — Japanese proverb
+- Vision without action is a daydream. Action without vision is a nightmare. — Japanese proverb
+- If you want to go fast, go alone. If you want to go far, go together. — African proverb
+- No man is an island. — John Donne
+- To be, or not to be: that is the question. — William Shakespeare
+- All the world's a stage. — William Shakespeare
+- This above all: to thine own self be true. — William Shakespeare
+- Our doubts are traitors, and make us lose the good we oft might win by fearing to attempt. — William Shakespeare
+- Brevity is the soul of wit. — William Shakespeare
+- What's done is done. — William Shakespeare
+- The fault, dear Brutus, is not in our stars, but in ourselves. — William Shakespeare
+- Nothing will come of nothing. — William Shakespeare
+- How far that little candle throws his beams! So shines a good deed in a naughty world. — William Shakespeare
+- Give every man thy ear, but few thy voice. — William Shakespeare
+- There is nothing either good or bad, but thinking makes it so. — William Shakespeare
+- The readiness is all. — William Shakespeare
+- Man is born free, and everywhere he is in chains. — Jean-Jacques Rousseau
+- I think, therefore I am. — René Descartes
+- If I have seen further, it is by standing on the shoulders of giants. — Isaac Newton
+- We can only see a short distance ahead, but we can see plenty there that needs to be done. — Alan Turing
+- A ship in harbor is safe, but that is not what ships are built for. — John A. Shedd
+- Luck is what happens when preparation meets opportunity. — Seneca
+- We suffer more often in imagination than in reality. — Seneca
+- It is not that we have a short time to live, but that we waste a lot of it. — Seneca
+- Difficulties strengthen the mind, as labor does the body. — Seneca
+- While we wait for life, life passes. — Seneca
+- Chance favors the prepared mind. — Louis Pasteur
+- Genius is one percent inspiration and ninety-nine percent perspiration. — Thomas Edison
+- I have not failed. I've just found 10,000 ways that won't work. — Thomas Edison
+- Many of life's failures are people who did not realize how close they were to success when they gave up. — Thomas Edison
+- If you want to lift yourself up, lift up someone else. — Booker T. Washington
+- The future belongs to those who believe in the beauty of their dreams. — Eleanor Roosevelt
+- It is during our darkest moments that we must focus to see the light. — Aristotle Onassis
+- Only a life lived for others is a life worthwhile. — Albert Einstein
+- Imagination is more important than knowledge. — Albert Einstein
+- Strive not to be a success, but rather to be of value. — Albert Einstein
+- Life is like riding a bicycle. To keep your balance you must keep moving. — Albert Einstein
+- Anyone who has never made a mistake has never tried anything new. — Albert Einstein
+- The important thing is not to stop questioning. — Albert Einstein
+- In the middle of difficulty lies opportunity. — Albert Einstein
+- I never dreamed about success. I worked for it. — Estée Lauder
+- The only way to do great work is to love what you do. — Steve Jobs
+- Stay hungry, stay foolish. — Steve Jobs
+- Ideas are easy. Implementation is hard. — Guy Kawasaki
+- Done is better than perfect. — Sheryl Sandberg
+- The best way out is always through. — Robert Frost
+- Two roads diverged in a wood, and I—I took the one less traveled by, and that has made all the difference. — Robert Frost
+- In three words I can sum up everything I've learned about life: it goes on. — Robert Frost
+- Nothing gold can stay. — Robert Frost
+- The woods are lovely, dark and deep, but I have promises to keep, and miles to go before I sleep. — Robert Frost
+- Not all those who wander are lost. — J.R.R. Tolkien
+- Even the smallest person can change the course of the future. — J.R.R. Tolkien
+- The man who does not read good books has no advantage over the man who cannot read them. — Mark Twain
+- Courage is resistance to fear, mastery of fear—not absence of fear. — Mark Twain
+- Kindness is a language which the deaf can hear and the blind can see. — Mark Twain
+- If you tell the truth, you don't have to remember anything. — Mark Twain
+- Never put off till tomorrow what may be done the day after tomorrow just as well. — Mark Twain
+- Whenever you find yourself on the side of the majority, it is time to pause and reflect. — Mark Twain
+- Do not go where the path may lead, go instead where there is no path and leave a trail. — Ralph Waldo Emerson
+- What lies behind us and what lies before us are tiny matters compared to what lies within us. — Ralph Waldo Emerson
+- Nothing great was ever achieved without enthusiasm. — Ralph Waldo Emerson
+- Trust thyself: every heart vibrates to that iron string. — Ralph Waldo Emerson
+- This time, like all times, is a very good one, if we but know what to do with it. — Ralph Waldo Emerson
+- It is not the length of life, but the depth of life. — Ralph Waldo Emerson
+- Go confidently in the direction of your dreams. Live the life you have imagined. — Henry David Thoreau
+- It's not what you look at that matters, it's what you see. — Henry David Thoreau
+- The price of anything is the amount of life you exchange for it. — Henry David Thoreau
+- Most men lead lives of quiet desperation. — Henry David Thoreau
+- Simplify, simplify. — Henry David Thoreau
+- If a man does not keep pace with his companions, perhaps it is because he hears a different drummer. — Henry David Thoreau
+- An investment in knowledge pays the best interest. — Benjamin Franklin
+- Well done is better than well said. — Benjamin Franklin
+- By failing to prepare, you are preparing to fail. — Benjamin Franklin
+- Either write something worth reading or do something worth writing. — Benjamin Franklin
+- Energy and persistence conquer all things. — Benjamin Franklin
+- Lost time is never found again. — Benjamin Franklin
+- Honesty is the best policy. — Benjamin Franklin
+- The only thing we have to fear is fear itself. — Franklin D. Roosevelt
+- Ask not what your country can do for you—ask what you can do for your country. — John F. Kennedy
+- The time is always right to do what is right. — Martin Luther King Jr.
+- Darkness cannot drive out darkness; only light can do that. Hate cannot drive out hate; only love can do that. — Martin Luther King Jr.
+- Injustice anywhere is a threat to justice everywhere. — Martin Luther King Jr.
+- You miss 100% of the shots you don't take. — Wayne Gretzky
+- Success is not the key to happiness. Happiness is the key to success. — Albert Schweitzer
+- Do what you can, with what you have, where you are. — Theodore Roosevelt
+- Believe you can and you're halfway there. — Theodore Roosevelt
+- Keep your eyes on the stars, and your feet on the ground. — Theodore Roosevelt
+- Comparison is the thief of joy. — Theodore Roosevelt
+- It is hard to fail, but it is worse never to have tried to succeed. — Theodore Roosevelt
+- The best preparation for tomorrow is doing your best today. — H. Jackson Brown Jr.
+- We are all in the gutter, but some of us are looking at the stars. — Oscar Wilde
+- Be yourself; everyone else is already taken. — Oscar Wilde
+- Experience is simply the name we give our mistakes. — Oscar Wilde
+- Live as if you were to die tomorrow. Learn as if you were to live forever. — Mahatma Gandhi
+- The future depends on what you do today. — Mahatma Gandhi
+- An eye for an eye only ends up making the whole world blind. — Mahatma Gandhi
+- Strength does not come from physical capacity. It comes from an indomitable will. — Mahatma Gandhi

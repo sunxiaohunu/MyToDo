@@ -1,133 +1,28 @@
-# MyToDo —— 桌面任务便签
+# MyToDo —— 桌面任务便签（个人分支）
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/JinmyYang/MyToDo/blob/master/LICENSE)
-[![Release](https://img.shields.io/github/v/release/JinmyYang/MyToDo)](https://github.com/JinmyYang/MyToDo/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/JinmyYang/MyToDo/total)](https://github.com/JinmyYang/MyToDo/releases)
-[![Stars](https://img.shields.io/github/stars/JinmyYang/MyToDo)](https://github.com/JinmyYang/MyToDo/stargazers)
+基于 [JinmyYang/MyToDo](https://github.com/JinmyYang/MyToDo) 二次开发，JinmyYang 的说明见 [README_JinmyYang.md](README_JinmyYang.md)。
 
-一个本地运行的 Windows 桌面任务便签软件,半透明无边框地显示在桌面上,能看到壁纸,类似精简版 Microsoft To Do。
+## JinmyYang 版
 
-**🌐 官网**：https://jinmyyang.github.io/MyToDo/
+- 下载地址：https://github.com/JinmyYang/MyToDo/releases/latest
+- 官网：https://jinmyyang.github.io/MyToDo/
 
-**⬇️ [下载 Windows 版](https://github.com/JinmyYang/MyToDo/releases/latest)**（进入发布页后下载 `MyToDo-Setup-v*.exe` 安装包，按向导安装）
+## 新增功能
 
-## 功能
-
-一个能自定义背景颜色、透明度、字体等外观的简约风格 todo 软件：任务新建、完成、拖拽排序、两层分组（子任务）、多页便签、锁定窗口、历史记录都在一块半透明的桌面便签上完成，数据全部保存在本地。已完成任务留在列表原位、用绿色对号标记，左侧圆点还能再点一下切到「需关注」灰色小旗状态；顶层任务行尾有星标，可把任务标为重要（导出/导入和重启都会保留）。底部栏左侧的时钟按钮可显示/隐藏「日期 + 周几 + 时间」，标题栏保持原样；中间翻页按钮可切换/新建/删除页面；右下角能把所有页的任务导出为带日期的同一个 Markdown 文件，也能从 Markdown 文件整体加载并还原页结构。
-
-| 低透明度下能看到壁纸 | 已完成任务留在原位、绿勾标识 |
-|:---:|:---:|
-| <img src="docs/img/low-opacity.png" width="280"> | <img src="docs/img/completed-panel.png" width="280"> |
-| **拖住行首把手即可排序（也支持长按）** | **锁定后很简约，移入鼠标点右上角锁头解锁** |
-| <img src="docs/img/drag-sort.png" width="280"> | <img src="docs/img/locked.png" width="280"> |
-| **设置界面，可自定义外观** | **右键顶部栏可退出程序** |
-| <img src="docs/img/settings.png" width="280"> | <img src="docs/img/quit.png" width="280"> |
-
-### 子任务（两层分组）
-
-一条任务下面可以挂一层子项，用来做「一级标题 + 二级事项」：
-
-- 鼠标移到任务上，行尾出现小加号 `+`，点一下就在这条任务下面新建子项
-- 想把已有任务挪进 / 挪出分组，拖住行首把手（或长按任务）拖到目标位置即可
-- 有子项的任务会加粗，右侧多出折叠箭头，点一下折叠或展开（状态会记住）
-- 点父项的圆点 = 整组完成；完成和关注的子项仍留在原位并变淡。
-- 恢复父项 = 整组回来；恢复子项会把它的父项一起带回来（否则子项会变成顶层新任务），
-  同组其他子项保持完成状态、留在原位
-- 历史任务窗口按时间平铺，专门有一列「上级任务」标出子项属于哪一组
-
-只支持两层：再深的层级在这么窄的便签里会挤成一团。
-
-### 多页便签
-
-底部栏时钟与导入导出按钮之间是翻页组：`‹ 1/3 › ＋`。
-
-- `‹` / `›` 切换上一页、下一页，页码显示「当前页/总页数」，到头时箭头变灰；换页时内容淡入，不会硬切
-- 窗口获得键盘焦点且不在编辑任务文字时，按 `Q` / `E` 也能翻上一页 / 下一页
-- `＋` 在末尾新建一页并切过去；页面不需要命名
-- 右击页码可删除当前页：页里的任务（含已完成）会移入历史记录，可以恢复；始终至少保留一页
-- 每页的任务列表和拖拽顺序互相独立；历史任务窗口是所有页共用的
-- 锁定后仍可翻页，只是隐藏 `＋` 和导入导出等操作按钮
-- 导出时所有页写进同一个 Markdown 文件，每页一个「第 N 页」标题；导入时按标题还原页结构（导入后停留在第 1 页）
-
-## 安装
-
-需要 Python 3.10+(在 3.13 上开发)。
-
-```bash
-python -m pip install -r requirements.txt
-```
+- **链接行**：任务文本是本机绝对路径时，行尾出现打开图标，单击即可打开；右键可设置关键词，在标签位置就地输入并随任务保存。
+- **每日格言**：鼠标悬停底栏时钟，显示当天的一条格言，中英文随界面语言切换。
+- **单条隐私**：右键「隐藏内容 / 显示内容」，只遮蔽这一条，与右上角全局隐私互不影响。
+- **多页便签**：底栏翻页、新建、删除页面；离开空页时自动清理；导出 / 导入按页还原。
+- **星标与需关注**：顶层任务可星标，左侧圆点可切换「需关注」，状态随导出 / 导入保留。
+- **内联完成**：已完成任务留在列表原位，不再使用独立的完成面板。
 
 ## 运行
 
 ```bash
+python -m pip install -r requirements.txt
 python main.py
 ```
 
-首次运行会在 `%APPDATA%\MyToDo\tasks.json` 创建数据文件（旧便携版 `.sticky_tasks` 里的数据会自动迁入）。
-
-## 使用
-
-1. [下载 Windows 版](https://github.com/JinmyYang/MyToDo/releases/latest) 的 `MyToDo-Setup-v*.exe` 安装包
-2. 双击安装包按向导安装（仅当前用户，不需要管理员权限）
-3. 从开始菜单或桌面快捷方式启动，任务数据保存在 `%APPDATA%\MyToDo`
-4. 卸载走「设置 → 应用」，卸载时可选是否删除数据
-
-## 测试
-
-```bash
-# 全部测试(数据层单测 + GUI 冒烟)
-python -m pytest tests/ -v
-
-# 仅数据层
-python -m pytest tests/test_task_store.py -v
-
-# GUI 冒烟(无界面,不弹窗)
-QT_QPA_PLATFORM=offscreen python -m pytest tests/test_gui_smoke.py -v
-```
-
-测试覆盖数据持久化、损坏文件恢复、外观设置以及主要 GUI 交互流程。
-
-## 技术栈
-
-- **Python 3.13** + **PySide6 6.11**(Qt for Python)
-- 数据持久化:JSON(`%APPDATA%\MyToDo\tasks.json`)
-- 安装器:Inno Setup 6(`mytodo.iss`)
-- 测试:pytest
-
-## 目录结构
-
-```
-project0711/
-├── main.py                  # 入口
-├── requirements.txt
-├── assets/
-│   └── icon.ico             # 应用图标
-├── installer/
-│   └── ChineseSimplified.isl # 安装向导简体中文语言包
-├── mytodo.iss               # Inno Setup 安装脚本
-├── sticky_tasks/
-│   ├── app_paths.py         # 数据/日志等路径解析
-│   ├── task_store.py        # 数据层(Task / TaskStore,含两层父子关系与多页)
-│   ├── json_io.py           # 原子文件写入
-│   ├── markdown_io.py       # 多页任务清单 ↔ 单个 Markdown 文件导出/加载
-│   ├── app_settings.py      # 外观设置模型与主题派生
-│   ├── task_item.py         # 任务项 widget(圆点 + 可编辑文本 + 折叠箭头)
-│   ├── history_window.py    # 历史任务批量管理窗口
-│   ├── settings_dialog.py   # 外观设置窗口
-│   └── main_window.py       # 主窗口(半透明/无边框/拖动/缩放)
-└── tests/
-    ├── test_app_settings.py # 外观设置测试
-    ├── test_task_store.py   # 数据层单测
-    └── test_gui_smoke.py    # GUI 冒烟测试
-```
-
-## 设计要点
-
-- **数据与 UI 分离**:`TaskStore` 不依赖 Qt,可单独测试;UI 只在交互时调用 store。
-- **半透明 + 圆角**:窗口 `WA_TranslucentBackground` + 容器 `rgba` 背景,文字保持不透明清晰;圆角外区域透明。
-- **拖动**:无边框窗口重写鼠标事件,点标题栏空白处拖动。
-- **空任务自清理**:新建留空的任务在失焦/完成时删除,避免空行堆积。
-
 ## 许可证
 
-[MIT](LICENSE) © 2026 JinmyYang
+[MIT](LICENSE)，原项目版权归 © 2026 JinmyYang 所有。

@@ -26,13 +26,13 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QSizePolicy,
 )
 from PySide6.QtCore import (
-    Qt, QEvent, QSize, QPoint, QPointF, Signal, QRectF, QPropertyAnimation,
-    QParallelAnimationGroup, QEasingCurve, QAbstractAnimation, QTimer,
-    QStandardPaths,
+    Qt, QEvent, QSize, QPoint, QPointF, QRectF, Signal,
+    QPropertyAnimation, QParallelAnimationGroup, QEasingCurve,
+    QAbstractAnimation, QTimer, QStandardPaths,
 )
 from PySide6.QtGui import (
     QCursor, QPixmap, QPainter, QPainterPath, QColor, QIcon, QFont, QPen,
-    QShortcut, QKeySequence,
+    QShortcut, QKeySequence, QTextDocument,
 )
 
 from . import APP_NAME
@@ -48,6 +48,7 @@ from .markdown_io import (
     markdown_pages,
     weekday_label,
 )
+from .quotes import pick_quote
 
 def build_qss(t: Theme) -> str:
     """根据主题动态生成 QSS。"""
@@ -95,6 +96,16 @@ QPlainTextEdit#taskEdit {{
     font-family: "{t.font_family}";
     padding: 5px 7px;
 }}
+QLineEdit#taskKeywordEdit {{
+    background: rgba({acc.red()},{acc.green()},{acc.blue()},55);
+    border: none;
+    border-radius: 6px;
+    color: rgba({acc.red()},{acc.green()},{acc.blue()},235);
+    selection-background-color: rgba({acc.red()},{acc.green()},{acc.blue()},120);
+    font-size: {t.font_size}px;
+    font-family: "{t.font_family}";
+    padding: 0px 6px;
+}}
 QLabel#titleLabel {{
     color: {t.fixed_title_color.name()};
     font-size: 11px;
@@ -108,6 +119,16 @@ QLabel#clockLabel {{
     font-weight: 700;
     letter-spacing: 1px;
     font-family: "Segoe UI Variable";
+}}
+QLabel#quoteBubble {{
+    background: transparent;
+    border: none;
+    color: rgba({ft.red()}, {ft.green()}, {ft.blue()}, 225);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    font-family: "Segoe UI Variable";
+    padding: 0px;
 }}
 QPushButton {{ color: {txt.name()}; background: transparent; border: none; }}
 QPushButton#inlineAddBtn {{
@@ -451,6 +472,37 @@ class ClockLabel(QLabel):
 FRIDAY_EMOJI = "😃"
 
 
+class QuoteBubble(QLabel):
+    """每日格言气泡:悬停时钟时浮在时钟上方,纯展示,不接收鼠标。"""
+
+    MAX_TEXT_W = 240  # 文本区最大宽度,超出自动换行
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("quoteBubble")
+        self.setWordWrap(True)
+        # 气泡被夹到鼠标下方时也不抢时钟的悬停状态
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def set_quote(self, text, max_text_w=None):
+        # QSS 字号必须在测量前生效,否则按默认字体量出的宽高偏小、文字被截
+        self.ensurePolished()
+        self.setText(text)
+        limit = self.MAX_TEXT_W
+        if max_text_w:
+            limit = max(80, min(limit, int(max_text_w)))
+        doc = QTextDocument()
+        doc.setDefaultFont(self.font())
+        doc.setPlainText(text)
+        doc.setTextWidth(limit)
+        width = max(1, min(limit, int(math.ceil(doc.idealWidth()))))
+        doc.setTextWidth(width)
+        height = int(math.ceil(doc.size().height()))
+        # QSS 无内边距无边框:尺寸就是文档量出的宽高,宽多留 2px 防末字换行
+        self.setFixedSize(width + 2, height)
+
+
 class FridayFace(QWidget):
     """周五彩蛋:底栏显示一个笑脸,纯展示,不可点击。"""
 
@@ -741,6 +793,9 @@ class MainWindow(QWidget):
 
         v.addWidget(self.corner_bar)
 
+        # 悬停时钟时弹出的每日格言气泡(浮在容器最上层,手动定位)
+        self.quote_bubble = QuoteBubble(self.container)
+
         # 首次按持久化状态决定是否显示日期时间
         self.clock_btn.set_active(self.settings.show_clock)
         self._apply_clock_visible(self.settings.show_clock)
@@ -768,6 +823,12 @@ class MainWindow(QWidget):
 
     def eventFilter(self, obj, event):
         et = event.type()
+        # 悬停时钟/离开时显示或收起每日格言气泡
+        if obj is getattr(self, "clock_label", None):
+            if et == QEvent.Enter:
+                self._show_quote_bubble()
+            elif et == QEvent.Leave:
+                self._hide_quote_bubble()
         # 时钟格子变宽变窄时重新挑时间文案,并让表情包始终紧跟文字
         if obj is getattr(self, "clock_area", None) and et == QEvent.Resize:
             self.clock_label._fit_avail(self._clock_avail_width())
@@ -899,6 +960,8 @@ class MainWindow(QWidget):
         item.collapse_toggled.connect(self.on_toggle_collapse)
         item.subtask_requested.connect(self.on_add_subtask)
         item.star_toggled.connect(self.on_star_changed)
+        item.keyword_changed.connect(self.on_link_keyword_changed)
+        item.private_changed.connect(self.on_private_changed)
         item.drag_started.connect(self._on_task_drag_started)
         item.drag_moved.connect(self._on_task_drag_moved)
         item.drag_finished.connect(self._on_task_drag_finished)
@@ -1024,6 +1087,14 @@ class MainWindow(QWidget):
 
     def on_star_changed(self, task_id, starred):
         self.store.set_starred(task_id, starred)
+
+    def on_private_changed(self, task_id, private):
+        """单条隐私切换后落盘;行内已自行切到遮罩态。"""
+        self.store.set_private(task_id, private)
+
+    def on_link_keyword_changed(self, task_id, keyword):
+        """关键词就地编辑提交后持久化;输入框由行内自己收起。"""
+        self.store.set_link_keyword(task_id, keyword)
 
     def keyPressEvent(self, event):
         """窗口级快捷键:Tab 新建任务,Q/E 翻页。
@@ -1459,7 +1530,37 @@ class MainWindow(QWidget):
         self.clock_label.set_variants(variants)
         # 容器宽度不随文本变化,拿它的可用宽度重新挑一次,避免标签停留在最短档
         self.clock_label._fit_avail(self._clock_avail_width())
-        self.clock_label.setToolTip(variants[0])
+
+    def _show_quote_bubble(self):
+        """悬停时间时显示当日格言;时钟未显示或词库为空时不弹。"""
+        if not self.clock_label.isVisible():
+            return
+        quote = pick_quote(datetime.now().date(), get_language())
+        if quote is None:
+            return
+        text, author = quote
+        body = f"{text}\n—— {author}" if author else text
+        # 时钟图标画在按钮内部(圆心 14px、半径 7.2px),文字左缘要对齐
+        # 图标的视觉左缘,而不是按钮外框
+        icon_pos = self.clock_btn.mapTo(self.container, QPoint(0, 0))
+        left = max(4, icon_pos.x() + 6)
+        avail = max(120, self.container.width() - left - 6)
+        self.quote_bubble.set_quote(body, avail)
+        x = max(4, min(
+            left,
+            self.container.width() - self.quote_bubble.width() - 4,
+        ))
+        clock_pos = self.clock_label.mapTo(self.container, QPoint(0, 0))
+        y = clock_pos.y() - self.quote_bubble.height() - 6
+        if y < 4:  # 上方放不下时改到时钟下方
+            y = clock_pos.y() + self.clock_label.height() + 6
+        y = max(4, min(y, self.container.height() - self.quote_bubble.height() - 4))
+        self.quote_bubble.move(x, y)
+        self.quote_bubble.raise_()
+        self.quote_bubble.show()
+
+    def _hide_quote_bubble(self):
+        self.quote_bubble.hide()
 
     def _clock_avail_width(self):
         layout = self.clock_area.layout()
@@ -1480,6 +1581,8 @@ class MainWindow(QWidget):
         self.clock_label.setVisible(show)
         if show:
             self._update_clock()
+        else:
+            self._hide_quote_bubble()
         self._sync_friday_face()
 
     def set_clock_visible(self, show):

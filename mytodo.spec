@@ -9,8 +9,13 @@
 """
 
 # assets/icon.ico 放到产物根目录的 assets/ 下,
-# 与 main.py 的 software_dir()/assets/icon.ico 路径一致
-datas = [("assets/icon.ico", "assets")]
+# 与 main.py 的 software_dir()/assets/icon.ico 路径一致;
+# 每日格言的 md 词库跟随 sticky_tasks 包,按 sys._MEIPASS/sticky_tasks/ 定位
+datas = [
+    ("assets/icon.ico", "assets"),
+    ("sticky_tasks/quotes_zh.md", "sticky_tasks"),
+    ("sticky_tasks/quotes_en.md", "sticky_tasks"),
+]
 
 a = Analysis(
     ["main.py"],

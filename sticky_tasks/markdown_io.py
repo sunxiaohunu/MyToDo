@@ -21,6 +21,9 @@
 层级用缩进表达(两个空格即可);复选框内的 x/X 表示已完成,
 ! 表示"未完成但需关注";加载时识别并还原对应状态。
 星标任务在复选框标记后带 "⭐ " 前缀,加载时识别并去掉。
+单条隐私任务同样带 "🔒 " 前缀,加载时识别并还原隐藏状态。
+带自定义关键词的链接行写成 "关键词 | 绝对路径"(如 `报告 | C:\a.md`),
+加载时只有 " | " 右侧是绝对路径形状才拆成关键词 + 路径。
 页标题按“第 N 页 / Page N”识别;没有页标题的旧文件整体落到第 1 页。
 """
 
@@ -35,6 +38,12 @@ from .task_store import Task
 
 _CHECKBOX = re.compile(r"^([ \t]*)[-*]\s*\[([ xX!])\]\s*(.*)$")
 _STAR_PREFIX = "⭐ "
+_PRIVATE_PREFIX = "🔒 "
+_ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+# "关键词 | 绝对路径":右侧必须以盘符/UNC/POSIX 绝对路径开头才拆
+_KEYWORD_LINE = re.compile(
+    r"^(?P<kw>.+?)\s*\|\s*(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/).*)$"
+)
 _PAGE_HEADING = re.compile(
     r"^#{1,6}\s*(?:第\s*(\d+)\s*页|page\s*(\d+))\s*$", re.IGNORECASE,
 )
@@ -56,7 +65,12 @@ def _checkbox_line(task: Task, indent: bool) -> str:
         mark = " "
     prefix = "  " if indent else ""
     star = _STAR_PREFIX if task.starred else ""
-    return f"{prefix}- [{mark}] {star}{task.text}".rstrip()
+    private = _PRIVATE_PREFIX if task.private else ""
+    body = task.text
+    keyword = (task.link_keyword or "").strip()
+    if keyword and _ABS_PATH.match(body.strip()):
+        body = f"{keyword} | {body}"
+    return f"{prefix}- [{mark}] {star}{private}{body}".rstrip()
 
 
 def _top_level(store, task):
@@ -139,6 +153,14 @@ def markdown_pages(text: str, now: datetime | None = None):
         starred = label.startswith("⭐")
         if starred:
             label = label[1:].lstrip()
+        private = label.startswith(_PRIVATE_PREFIX)
+        if private:
+            label = label[len(_PRIVATE_PREFIX):].lstrip()
+        keyword = ""
+        keyword_line = _KEYWORD_LINE.match(label)
+        if keyword_line:
+            keyword = keyword_line.group("kw").strip()
+            label = keyword_line.group("path").strip()
         if not label:
             continue
         task = Task(
@@ -149,6 +171,8 @@ def markdown_pages(text: str, now: datetime | None = None):
             page_id=page_at(current),
             starred=starred,
             attention=mark == "!",
+            link_keyword=keyword,
+            private=private,
         )
         if indent and last_top is not None and last_top.page_id == task.page_id:
             task.parent_id = last_top.id

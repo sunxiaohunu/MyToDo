@@ -675,6 +675,68 @@ def test_markdown_roundtrip_keeps_star(tmp_path):
     assert loaded[0].text == "重要任务"
 
 
+def test_link_keyword_persists_without_touching_text(tmp_path):
+    """关键词单独存储:默认空,设置后落盘,任务文本保持不变。"""
+    path = tmp_path / "tasks.json"
+    store = TaskStore(path)
+    task = store.add(r"D:\资料\报告.md")
+    assert task.link_keyword == ""
+
+    store.set_link_keyword(task.id, "  报告 ")
+    reloaded = TaskStore(path).get(task.id)
+    assert reloaded.link_keyword == "报告"
+    assert reloaded.text == r"D:\资料\报告.md"
+
+
+def test_markdown_roundtrip_keeps_link_keyword(tmp_path):
+    """带关键词的链接行导出为 "关键词 | 路径",导入后关键词与文本还原。"""
+    from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add(r"D:\资料\报告.md")
+    store.set_link_keyword(task.id, "报告")
+
+    text = export_markdown(store)
+    assert "- [ ] 报告 | D:\\资料\\报告.md" in text
+
+    loaded = tasks_from_markdown(text)
+    assert loaded[0].text == r"D:\资料\报告.md"
+    assert loaded[0].link_keyword == "报告"
+
+
+def test_markdown_roundtrip_keeps_private_flag(tmp_path):
+    """单条隐私导出带 🔒 前缀,导入后恢复隐藏状态;可与星标共存。"""
+    from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("私密事项")
+    store.set_private(task.id, True)
+    store.set_starred(task.id, True)
+
+    text = export_markdown(store)
+    assert "- [ ] ⭐ 🔒 私密事项" in text
+
+    loaded = tasks_from_markdown(text)
+    assert loaded[0].text == "私密事项"
+    assert loaded[0].private is True
+    assert loaded[0].starred is True
+
+
+def test_markdown_keyword_only_splits_before_absolute_paths(tmp_path):
+    """普通文本里出现的 "|" 不会被拆成关键词。"""
+    from sticky_tasks.markdown_io import export_markdown, markdown_pages
+
+    _, tasks = markdown_pages("- [ ] 计划 | 明天再说\n")
+    assert tasks[0].text == "计划 | 明天再说"
+    assert tasks[0].link_keyword == ""
+
+    # 关键词只在链接行导出;普通文本即使存了关键词也不拼进正文
+    store = TaskStore(tmp_path / "tasks.json")
+    plain = store.add("买牛奶")
+    store.set_link_keyword(plain.id, "废话")
+    assert "- [ ] 买牛奶" in export_markdown(store)
+
+
 def test_markdown_export_import_roundtrip(tmp_path):
     """导出带日期和复选框;再导入后文字、层级、完成状态保持。"""
     from datetime import datetime

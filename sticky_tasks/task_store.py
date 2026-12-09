@@ -32,6 +32,7 @@ class Task:
         self, id, text, completed=False, created_at=None, completed_at=None,
         deleted=False, deleted_at=None, parent_id=None, collapsed=False,
         page_id=None, starred=False, attention=False,
+        link_keyword="", private=False,
     ):
         self.id = id
         self.text = text
@@ -45,6 +46,8 @@ class Task:
         self.page_id = page_id or ""         # 所属页 id;空 = 加载时归入第一页
         self.starred = bool(starred)         # 星标(重要标记)
         self.attention = bool(attention)     # 关注标记:未完成但要留意
+        self.link_keyword = link_keyword or ""  # 链接行的自定义关键词(仅展示)
+        self.private = bool(private)         # 单条隐私:内容以掩码展示,不影响其他任务
 
     def to_dict(self):
         return {
@@ -60,6 +63,8 @@ class Task:
             "page_id": self.page_id,
             "starred": self.starred,
             "attention": self.attention,
+            "link_keyword": self.link_keyword,
+            "private": self.private,
         }
 
     @classmethod
@@ -77,6 +82,8 @@ class Task:
             page_id=d.get("page_id") or "",
             starred=d.get("starred", False),
             attention=d.get("attention", False),
+            link_keyword=d.get("link_keyword") or "",
+            private=d.get("private", False),
         )
 
     @property
@@ -488,6 +495,22 @@ class TaskStore:
         if t is None:
             return
         t.starred = bool(starred)
+        self.save()
+
+    def set_link_keyword(self, task_id, keyword):
+        """设置链接行的自定义关键词(只是展示标识,不改任务文本)。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        t.link_keyword = (keyword or "").strip()
+        self.save()
+
+    def set_private(self, task_id, private):
+        """设置单条任务的隐私状态:只影响这一行的展示,与全局隐私无关。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        t.private = bool(private)
         self.save()
 
     def set_attention(self, task_id, attention):

@@ -6,7 +6,8 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QLabel, QStackedWidget,
-    QMenu, QFrame, QPlainTextEdit, QSizePolicy, QApplication, QSpacerItem,
+    QMenu, QFrame, QPlainTextEdit, QLineEdit, QSizePolicy, QApplication,
+    QSpacerItem,
 )
 from PySide6.QtCore import (
     Signal, Qt, QEvent, QTimer, QPoint, QPointF, QRectF, QUrl,
@@ -44,6 +45,7 @@ def local_path_target(text):
 
 CHILD_INDENT = 16  # 子项相对父项的缩进宽度(与父项圆点直径同量级)
 OPEN_GAP = 6       # 打开符号与路径文字之间的间距
+KEYWORD_MAX_W = 120  # 链接关键词标签的最大宽度,超出右侧省略
 
 _MENU_QSS = """
 QMenu {
@@ -707,6 +709,8 @@ class TaskItem(QWidget):
     - 鼠标停在行上时行尾出现小加号,点它 → subtask_requested(task_id)
     - 顶层任务行尾有星标,点它切换重要标记 → star_toggled(task_id, starred)
     - 右键 → 编辑/折叠/删除 菜单;编辑提交且变化 → text_changed(task_id, text)
+    - 链接行右键设置关键词 → 就地输入,提交且变化 → keyword_changed(task_id, keyword)
+    - 右键隐藏/显示内容 → private_changed(task_id, hidden)
     - 编辑后文本被清空 → delete_requested(task_id)
     """
 
@@ -716,6 +720,8 @@ class TaskItem(QWidget):
     collapse_toggled = Signal(str)
     subtask_requested = Signal(str)
     star_toggled = Signal(str, bool)
+    keyword_changed = Signal(str, str)
+    private_changed = Signal(str, bool)
     drag_started = Signal(str, QPoint)
     drag_moved = Signal(str, QPoint)
     drag_finished = Signal(str)
@@ -731,6 +737,7 @@ class TaskItem(QWidget):
         self._attention = bool(task.attention) and not self._completed
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
         self._open_path = None     # 整条文本是本机存在的路径时,为可打开的行
+        self._link_row = False     # 原文是否链接行(不受隐私遮蔽影响,星标按它判断)
         self._hovered = False
         self._level = task.level          # 0 = 顶层,1 = 子项
         self._has_children = False
@@ -739,6 +746,7 @@ class TaskItem(QWidget):
         self._reset_edit_scroll_pending = False
         self._press_global_pos = None
         self._dragging = False
+        self._link_hover_count = 0  # 悬停在链接文字/关键词上的计数,>0 时监听 Ctrl
         self._sep_color = QColor(255, 255, 255, 8)
         self._hover_color = QColor(255, 255, 255, 6)
         self._guide_color = QColor(255, 255, 255, 26)
@@ -795,8 +803,12 @@ class TaskItem(QWidget):
         self.label.setMaximumWidth(16777215)
         self.label.setCursor(QCursor(Qt.IBeamCursor))
         self.label.installEventFilter(self)
+        # 悬停时跟踪 Ctrl 键,把光标换成可点击的手形提示
+        self.label.setMouseTracking(True)
 
         self.edit = None  # 懒创建,见 _ensure_edit()
+        self.keyword_edit = None  # 关键词就地输入框,懒创建
+        self._keyword_editing = False
 
         # 打开符号:整条文本是本机存在的路径时,紧跟文字末尾出现
         self.open_btn = OpenButton()
@@ -839,16 +851,32 @@ class TaskItem(QWidget):
         self.star.clicked.connect(self._on_star_clicked)
         self._text_row.insertWidget(1, self.star)
 
+        # 链接行的自定义关键词:路径前的小标签,用来一眼识别内容;
+        # 只有链接行且设有关键词时才显示,没有时不占位。
+        self.keyword = QLabel()
+        self.keyword.setObjectName("taskKeyword")
+        self.keyword.setTextFormat(Qt.PlainText)
+        self.keyword.setCursor(QCursor(Qt.ArrowCursor))
+        self.keyword.setVisible(False)
+        self.keyword.setMouseTracking(True)
+        self.keyword.installEventFilter(self)
+        self._text_row.insertWidget(0, self.keyword)
+
         self._apply_text_style()
         self._sync_plus()   # 子项建出来就没有下一层,先按初始层级定好占位
         self._sync_star()
         self._sync_chev()
         self._sync_open()
 
-    # ---- 隐藏文本(隐私模式) ----
+    # ---- 隐藏文本(全局隐私 / 单条隐私) ----
+    @property
+    def _content_hidden(self):
+        """全局隐私或单条隐私任一开启时,这一行都按隐藏态展示。"""
+        return self._text_hidden or bool(self.task.private)
+
     def _display_text(self):
         """展示层文本:隐藏态用固定掩码,否则原文+断行零宽空格。"""
-        if self._text_hidden:
+        if self._content_hidden:
             return TEXT_MASK
         return wrap_for_label(self.task.text or "")
 
@@ -951,8 +979,8 @@ class TaskItem(QWidget):
 
     def _sync_star(self):
         """星标只给普通文本的顶层行:链接行整行就是打开入口,不叠加星标;
-        已完成/锁定的行照常展示,锁定时只读。"""
-        available = self._level == 0 and not self._open_path
+        已完成/锁定的行照常展示,锁定时只读。隐私态按原文判断,链接行仍不显示。"""
+        available = self._level == 0 and not self._link_row
         self.star.set_available(available)
         self.star.set_clickable(available and not self._locked)
         self.star.set_active(available and self._hovered)
@@ -969,13 +997,16 @@ class TaskItem(QWidget):
         隐私模式只展示掩码,不暴露路径,也不给入口;锁定态只读编辑,
         但打开不改变任务,仍可点击。
         """
-        self._open_path = (
-            None if self._text_hidden else local_path_target(self.task.text)
-        )
-        openable = bool(self._open_path)
-        self.open_btn.set_available(openable)
+        target = local_path_target(self.task.text)
+        # 隐私只挡住打开入口(文字/符号/关键词);圆点的小旗子表示"这行能
+        # 打开",不随隐私开关变化
+        self._link_row = bool(target)
+        self._open_path = None if self._content_hidden else target
+        openable = bool(target)
+        self.open_btn.set_available(bool(self._open_path))
         self.dot.set_openable(openable)
         self._sync_star()   # 链接行不叠加星标,可用性跟着可打开状态走
+        self._apply_link_label()
         # 文字行里有行内图标(顶层行的星标 / 可打开的符号)时,文字按内容
         # 宽度靠左排,余量留给行尾;普通行文字重新用满整行。
         inline = openable or self._level == 0
@@ -992,10 +1023,124 @@ class TaskItem(QWidget):
         self._apply_label_weight()
         self._schedule_fit_height()
 
+    def _toggle_private(self):
+        """切换单条隐私:只影响本行展示,与全局隐私互不覆盖。"""
+        self.task.private = not bool(self.task.private)
+        self._sync_open()
+        self.private_changed.emit(self.task.id, self.task.private)
+
     def _on_open_clicked(self):
         if not self._open_path:
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(self._open_path))
+
+    def _apply_link_label(self):
+        """链接行单行展示,超宽时由 _fit_label_height 做中部省略;
+        链接行不弹悬停提示,其它行照旧任意字符换行。"""
+        self.label.setToolTip("")
+        if self._open_path:
+            self.label.setWordWrap(False)
+            self.label.setText(self.task.text)   # 稍后按可用宽度省略
+        else:
+            self.label.setWordWrap(True)
+            self.label.setText(self._display_text())
+            if self._link_hover_count:   # 不再是链接行,撤掉悬停监听
+                self._reset_link_hover()
+            if self._keyword_editing:    # 不再是链接行,关键词输入框收起
+                self._cancel_keyword_edit()
+        self._sync_keyword_chip()
+
+    def _sync_keyword_chip(self):
+        """关键词小标签:只在链接行且有关键词时显示,超宽右侧省略。"""
+        if self._keyword_editing:   # 就地输入期间编辑框顶替标签
+            return
+        keyword = (self.task.link_keyword or "").strip()
+        if not self._open_path or not keyword:
+            self.keyword.setCursor(QCursor(Qt.ArrowCursor))
+            self.keyword.setVisible(False)
+            self.keyword.setText("")
+            return
+        # 单击即可打开,标签常显手形提示
+        self.keyword.setCursor(QCursor(Qt.PointingHandCursor))
+        shown = self.keyword.fontMetrics().elidedText(
+            keyword, Qt.ElideRight, KEYWORD_MAX_W,
+        )
+        if self.keyword.text() != shown:
+            self.keyword.setText(shown)
+        self.keyword.setVisible(True)
+
+    def refresh_link_keyword(self):
+        """关键词修改后重排标签、文字省略与行高。"""
+        self._sync_open()
+
+    # ---- 关键词就地输入 ----
+    def _ensure_keyword_edit(self):
+        """懒创建关键词输入框:平时只有少数链接行会设关键词。"""
+        if self.keyword_edit is not None:
+            return self.keyword_edit
+        edit = QLineEdit(self)
+        edit.setObjectName("taskKeywordEdit")
+        edit.setPlaceholderText(t("task.keyword_prompt"))
+        edit.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        edit.installEventFilter(self)
+        edit.returnPressed.connect(self._commit_keyword_edit)
+        edit.textChanged.connect(self._resize_keyword_edit)
+        edit.hide()
+        self._text_row.insertWidget(0, edit)
+        self.keyword_edit = edit
+        return edit
+
+    def start_keyword_edit(self):
+        """链接行右键设置关键词:在关键词标签的位置就地输入。"""
+        if self._locked or not self._open_path:
+            return
+        if self.stack.currentIndex() == self._EDIT_PAGE:
+            return
+        edit = self._ensure_keyword_edit()
+        if self._keyword_editing:
+            edit.setFocus()
+            edit.selectAll()
+            return
+        self._keyword_editing = True
+        self.keyword.setVisible(False)
+        edit.ensurePolished()   # QSS 字号要先生效,量出的宽度才准
+        edit.setFixedHeight(self.label.fontMetrics().height() + 4)
+        edit.setText((self.task.link_keyword or "").strip())
+        edit.show()
+        edit.setFocus()
+        edit.selectAll()
+        self._resize_keyword_edit()
+        self._schedule_fit_height()
+
+    def _resize_keyword_edit(self):
+        if self.keyword_edit is None:
+            return
+        fm = self.keyword_edit.fontMetrics()
+        width = fm.horizontalAdvance(self.keyword_edit.text()) + 28
+        self.keyword_edit.setFixedWidth(max(64, min(KEYWORD_MAX_W, width)))
+
+    def _commit_keyword_edit(self):
+        if not self._keyword_editing:
+            return
+        self._keyword_editing = False
+        edit = self.keyword_edit
+        text = edit.text().strip()
+        edit.hide()
+        if text != (self.task.link_keyword or "").strip():
+            self.task.link_keyword = text
+            self._sync_open()
+            self.keyword_changed.emit(self.task.id, text)
+        else:
+            self._sync_keyword_chip()
+        self._schedule_fit_height()
+
+    def _cancel_keyword_edit(self):
+        if not self._keyword_editing:
+            return
+        self._keyword_editing = False
+        self.keyword_edit.hide()
+        self._sync_keyword_chip()
+        self._schedule_fit_height()
 
     def _apply_text_style(self):
         """完成/关注行统一降透明度,和普通未完成行拉开辨识度。
@@ -1012,8 +1157,15 @@ class TaskItem(QWidget):
             self.label.setStyleSheet(
                 f"color: rgba({accent.red()},{accent.green()},{accent.blue()},235);"
             )
+            self.keyword.setStyleSheet(
+                "QLabel#taskKeyword {"
+                f" color: rgba({accent.red()},{accent.green()},{accent.blue()},235);"
+                f" background: rgba({accent.red()},{accent.green()},{accent.blue()},38);"
+                " border-radius: 6px; padding: 0px 6px; }"
+            )
         else:
             self.label.setStyleSheet("")
+            self.keyword.setStyleSheet("")
 
     def _apply_label_weight(self):
         font = QFont(self._font_family)
@@ -1022,6 +1174,9 @@ class TaskItem(QWidget):
             font.setWeight(QFont.DemiBold)
         font.setUnderline(bool(self._open_path))
         self.label.setFont(font)
+        keyword_font = QFont(font)
+        keyword_font.setUnderline(False)   # 关键词标签不加链接下划线
+        self.keyword.setFont(keyword_font)
         if self.edit is not None:
             edit_font = QFont(font)
             edit_font.setUnderline(False)  # 编辑框里不要链接观感
@@ -1204,11 +1359,15 @@ class TaskItem(QWidget):
             space += sum(
                 w.width() + spacing for w in (self.plus, self.chev)
             )
-            if not self._open_path:
+            if not self._link_row:
                 # 行内星标两侧各有一段布局间距。占位常驻、只是平时不绘制,
                 # 悬停时星标出现不会把文字挤动。
                 space += self.star.width() + 2 * OPEN_GAP
         if self._open_path:
+            if self._keyword_editing and self.keyword_edit is not None:
+                space += self.keyword_edit.width() + OPEN_GAP
+            elif (self.task.link_keyword or "").strip():
+                space += self.keyword.sizeHint().width() + OPEN_GAP
             space += self.open_btn.width() + 2 * OPEN_GAP
         return space
 
@@ -1218,10 +1377,25 @@ class TaskItem(QWidget):
         文字行内跟着星标/打开符号的行把文字宽度钉在内容宽度上,多余空白
         留在行尾;文字变窄后行高也要按新宽度重算。
         """
+        # 字体可能刚被主题改写,先按当前字体重新省略关键词再算可用宽度
+        self._sync_keyword_chip()
         m = self._layout.contentsMargins()
         w = self.width() - m.left() - m.right() - self._side_space()
         text_width = max(w, 40)
-        if self._open_path or self._level == 0:
+        if self._open_path:
+            # 链接行是单行:超出可用宽度时保留盘符开头和文件名结尾,
+            # 中间用省略号,而不是把路径劈成两截换行。
+            fm = self.label.fontMetrics()
+            shown = fm.elidedText(
+                self.task.text, Qt.ElideMiddle, max(text_width, 40),
+            )
+            if self.label.text() != shown:
+                self.label.setText(shown)
+            natural = fm.horizontalAdvance(shown) + 4
+            self.label.setMinimumWidth(0)
+            self.label.setMaximumWidth(max(40, min(natural, text_width)))
+            self.label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        elif self._level == 0:
             natural = (
                 self.label.fontMetrics().horizontalAdvance(self.task.text) + 4
             )
@@ -1321,6 +1495,16 @@ class TaskItem(QWidget):
     def eventFilter(self, obj, event):
         if obj is self.label:
             et = event.type()
+            if (
+                et == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton
+                and self._open_path
+                and event.modifiers() & Qt.ControlModifier
+            ):
+                # 链接行:按住 Ctrl 点文字直接打开,不再进入拖拽/长按流程
+                self._cancel_drag_gesture()
+                self._on_open_clicked()
+                return True
             if et == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
                 self._cancel_drag_gesture()
                 self.start_edit()
@@ -1343,10 +1527,53 @@ class TaskItem(QWidget):
                 if distance > QApplication.startDragDistance():
                     self._cancel_drag_gesture()
                 return True
+            if (
+                et == QEvent.MouseMove
+                and self._open_path
+                and self._press_global_pos is None
+            ):
+                self._sync_link_cursor(
+                    bool(event.modifiers() & Qt.ControlModifier)
+                )
+                return False
+            if et == QEvent.Enter and self._open_path:
+                self._link_hover_enter()
+                return False
+            if et == QEvent.Leave and self._open_path:
+                self._link_hover_leave()
+                return False
             if et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
                 if self._press_global_pos is not None or self._dragging:
                     self._finish_drag_gesture()
                     return True
+        if obj is getattr(self, "keyword", None):
+            et = event.type()
+            if (
+                et == QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton
+                and self._open_path
+            ):
+                # 关键词标签是打开入口:单击直接打开,不需要 Ctrl
+                self._on_open_clicked()
+                return True
+            if et == QEvent.MouseMove and self._open_path:
+                self._sync_link_cursor(
+                    bool(event.modifiers() & Qt.ControlModifier)
+                )
+                return False
+            if et == QEvent.Enter and self._open_path:
+                self._link_hover_enter()
+                return False
+            if et == QEvent.Leave and self._open_path:
+                self._link_hover_leave()
+                return False
+        if obj is getattr(self, "keyword_edit", None):
+            if event.type() == QEvent.FocusOut:
+                self._commit_keyword_edit()
+                return False
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self._cancel_keyword_edit()
+                return True
         if obj is getattr(self, "edit", None):
             if event.type() == QEvent.FocusOut:
                 self._on_editing_finished()
@@ -1360,7 +1587,53 @@ class TaskItem(QWidget):
                 if event.key() == Qt.Key_Escape:
                     self._exit_edit()
                     return True
+        if (
+            self._link_hover_count > 0
+            and event.type() in (QEvent.KeyPress, QEvent.KeyRelease)
+            and event.key() == Qt.Key_Control
+        ):
+            # 悬停在链接上时监听 Ctrl 按下/松开,不必等鼠标移动就切换光标
+            self._sync_link_cursor(event.type() == QEvent.KeyPress)
         return super().eventFilter(obj, event)
+
+    def _sync_link_cursor(self, ctrl=None):
+        """光标:链接文字按 Ctrl 为手形;关键词标签单击即可打开,常显手形。"""
+        if ctrl is None:
+            ctrl = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+        hint = bool(self._open_path) and ctrl
+        label_shape = (
+            Qt.PointingHandCursor if hint
+            else (Qt.ArrowCursor if self._locked else Qt.IBeamCursor)
+        )
+        if self.label.cursor().shape() != label_shape:
+            self.label.setCursor(QCursor(label_shape))
+        keyword_shape = Qt.PointingHandCursor if self._open_path else Qt.ArrowCursor
+        if self.keyword.cursor().shape() != keyword_shape:
+            self.keyword.setCursor(QCursor(keyword_shape))
+
+    def _link_hover_enter(self):
+        """进入链接文字/关键词:挂上应用级事件过滤,及时响应 Ctrl 键。"""
+        self._link_hover_count += 1
+        if self._link_hover_count == 1:
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
+        self._sync_link_cursor()
+
+    def _link_hover_leave(self):
+        self._link_hover_count = max(0, self._link_hover_count - 1)
+        if self._link_hover_count == 0:
+            self._reset_link_hover()
+        else:
+            self._sync_link_cursor(False)
+
+    def _reset_link_hover(self):
+        """撤掉悬停监听并恢复默认光标(离开链接或行不再是链接时)。"""
+        self._link_hover_count = 0
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._sync_link_cursor(False)
 
     def _on_handle_drag_started(self, global_pos):
         if self._locked:
@@ -1412,6 +1685,12 @@ class TaskItem(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(_MENU_QSS)
         act_edit = menu.addAction(t("task.edit"))
+        act_private = menu.addAction(
+            t("task.show_content") if self.task.private else t("task.hide_content")
+        )
+        act_keyword = None
+        if self._open_path:
+            act_keyword = menu.addAction(t("task.keyword_menu"))
         act_collapse = None
         if self._has_children:
             act_collapse = menu.addAction(
@@ -1422,6 +1701,10 @@ class TaskItem(QWidget):
         chosen = menu.exec(event.globalPos())
         if chosen is act_edit:
             self.start_edit()
+        elif chosen is act_private:
+            self._toggle_private()
+        elif act_keyword is not None and chosen is act_keyword:
+            self.start_keyword_edit()
         elif act_collapse is not None and chosen is act_collapse:
             self.collapse_toggled.emit(self.task.id)
         elif chosen is act_del:
@@ -1443,5 +1726,7 @@ class TaskItem(QWidget):
         self.label.setCursor(QCursor(Qt.ArrowCursor if locked else Qt.IBeamCursor))
         if locked and self.stack.currentIndex() == self._EDIT_PAGE:
             self._on_editing_finished()  # 提交而非丢弃已输入的文本
+        if locked and self._keyword_editing:
+            self._commit_keyword_edit()  # 关键词输入同样提交而非丢弃
         self._schedule_fit_height()  # 圆点显隐后重算文本宽度与行高
         self.update()

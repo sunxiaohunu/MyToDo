@@ -1938,6 +1938,85 @@ def test_friday_face_sits_after_clock_icon_and_follows_time(app, monkeypatch):
         w.close()
 
 
+def test_hover_clock_shows_daily_quote_bubble(app, monkeypatch, tmp_path):
+    """悬停时间显示当日格言气泡,离开收起;时钟不再弹系统 tooltip。"""
+    from datetime import date
+    from sticky_tasks.i18n import get_language
+    from sticky_tasks.quotes import pick_quote
+
+    _pin_date(monkeypatch, date(2026, 12, 9))
+    settings_path = tmp_path / "settings.json"
+    AppSettings(show_clock=True).save(settings_path)
+    w = MainWindow(TaskStore(tmp_path / "tasks.json"), settings_path=settings_path)
+    w.show()
+    app.processEvents()
+
+    assert w.clock_label.toolTip() == ""
+    assert not w.quote_bubble.isVisible()
+
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Enter))
+    app.processEvents()
+    text, author = pick_quote(date(2026, 12, 9), get_language())
+    assert w.quote_bubble.isVisible()
+    assert text in w.quote_bubble.text()
+    assert author in w.quote_bubble.text()
+    # 尺寸按内容量出,不能被压成一小块(空文档量测回归)
+    assert w.quote_bubble.width() > 100
+    assert w.quote_bubble.height() > 20
+    # 样式与时间一致:同字号,左侧与时钟图标视觉左缘对齐
+    assert w.quote_bubble.font().pixelSize() == w.clock_label.font().pixelSize()
+    icon_left = w.clock_btn.mapTo(w.container, QPoint(0, 0)).x()
+    assert w.quote_bubble.x() == max(4, icon_left + 6)
+    # 气泡浮在时钟上方,且横向不出容器
+    clock_top = w.clock_label.mapTo(w.container, QPoint(0, 0)).y()
+    assert w.quote_bubble.geometry().bottom() < clock_top
+    assert w.quote_bubble.x() >= 0
+    assert w.quote_bubble.geometry().right() <= w.container.width()
+
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Leave))
+    app.processEvents()
+    assert not w.quote_bubble.isVisible()
+
+    # 窄窗口:气泡按容器宽度收敛,不越界被裁
+    w.resize(230, 420)
+    app.processEvents()
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Enter))
+    app.processEvents()
+    assert w.quote_bubble.isVisible()
+    assert w.quote_bubble.x() >= 0
+    assert w.quote_bubble.geometry().right() <= w.container.width()
+    assert w.quote_bubble.geometry().bottom() <= w.container.height()
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Leave))
+    w.close()
+
+
+def test_quote_bubble_hidden_while_clock_off(app, monkeypatch, tmp_path):
+    """时钟关着时不弹格言;打开后悬停出现,再关掉立即收起。"""
+    from datetime import date
+
+    _pin_date(monkeypatch, date(2026, 12, 9))
+    settings_path = tmp_path / "settings.json"
+    AppSettings(show_clock=False).save(settings_path)
+    w = MainWindow(TaskStore(tmp_path / "tasks.json"), settings_path=settings_path)
+    w.show()
+    app.processEvents()
+
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Enter))
+    app.processEvents()
+    assert not w.quote_bubble.isVisible()
+
+    QTest.mouseClick(w.clock_btn, Qt.LeftButton)
+    app.processEvents()
+    QApplication.sendEvent(w.clock_label, QEvent(QEvent.Enter))
+    app.processEvents()
+    assert w.quote_bubble.isVisible()
+
+    QTest.mouseClick(w.clock_btn, Qt.LeftButton)
+    app.processEvents()
+    assert not w.quote_bubble.isVisible()
+    w.close()
+
+
 def test_friday_face_only_on_friday(app, monkeypatch):
     """非周五不显示;日期翻到周五后,下一次时钟刷新自动出现。"""
     from datetime import date
@@ -2516,6 +2595,182 @@ def test_plain_text_task_has_no_open_button(app, monkeypatch, tmp_path):
     assert not item.open_btn.isVisible()
     assert item.dot._openable is False
     assert not item.label.font().underline()
+    # 普通行保持任意字符换行,也不带链接悬停提示
+    assert item.label.wordWrap() is True
+    assert item.label.toolTip() == ""
+    w.close()
+
+
+def test_long_path_stays_single_line_with_middle_ellipsis(app, monkeypatch, tmp_path):
+    """链接行不换行:超宽时中间省略,保留文件名,完整路径进悬停提示。"""
+    target = tmp_path / ("a-very-long-folder-name-" * 3) / "最终报告.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    w.resize(300, 460)
+    for _ in range(3):
+        app.processEvents()
+
+    item = w._active_items[task.id]
+    label = item.label
+    assert label.wordWrap() is False
+    shown = label.text()
+    assert "\n" not in shown
+    assert "…" in shown                      # 中部省略号
+    assert shown.startswith("C:")            # 开头保留盘符
+    assert shown.endswith(".md")             # 尾巴保留文件名(离屏字体宽,可能只留住后缀)
+    assert item.task.text == str(target)     # store 里始终是完整原文
+    assert label.fontMetrics().horizontalAdvance(shown) <= item.width()
+    # 单行高度:长路径不会让行变成两行
+    assert label.height() <= label.fontMetrics().lineSpacing() + 8
+    assert label.toolTip() == ""             # 链接行不弹悬停提示
+    w.close()
+
+
+def test_ctrl_click_on_path_text_opens_directly(app, monkeypatch, tmp_path):
+    """链接行:按住 Ctrl 点文字直接打开;普通单击不触发打开。"""
+    target = tmp_path / "ctrl.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+
+    QTest.mouseClick(item.label, Qt.LeftButton, Qt.ControlModifier)
+    assert [Path(u.toLocalFile()) for u in opened] == [target]
+
+    QTest.mouseClick(item.label, Qt.LeftButton)
+    app.processEvents()
+    assert len(opened) == 1
+    w.close()
+
+
+def test_link_keyword_chip_precedes_path_and_hides_in_privacy(
+    app, monkeypatch, tmp_path,
+):
+    """关键词标签排在路径前,链接图标仍贴文字;隐私模式一并隐藏。"""
+    target = tmp_path / "report.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    store.set_link_keyword(task.id, "季度报告")
+    item = w._active_items[task.id]
+    item.refresh_link_keyword()
+    QTest.qWait(20)
+
+    assert item.keyword.isVisible()
+    assert item.keyword.text() == "季度报告"
+    assert item.keyword.geometry().x() < item.label.geometry().x()
+    gap = item.open_btn.geometry().left() - (
+        item.label.geometry().left() + item.label.geometry().width())
+    assert 0 <= gap <= 10
+
+    w.set_text_hidden(True)
+    QTest.qWait(20)
+    assert not item.keyword.isVisible()
+
+    w.set_text_hidden(False)
+    QTest.qWait(20)
+    assert item.keyword.isVisible()
+    w.close()
+
+
+def test_keyword_inline_edit_updates_link_row(app, monkeypatch, tmp_path):
+    """设置关键词改成就地输入:回车提交写入 store,Esc 取消不改数据。"""
+    target = tmp_path / "k.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+
+    item.start_keyword_edit()
+    QTest.qWait(20)
+    edit = item.keyword_edit
+    assert edit is not None and edit.isVisible()
+    assert not item.keyword.isVisible()
+    edit.setText("资料")
+    QTest.keyClick(edit, Qt.Key_Return)
+    QTest.qWait(20)
+    assert store.get(task.id).link_keyword == "资料"
+    assert not edit.isVisible()
+    assert item.keyword.isVisible()
+    assert item.keyword.text() == "资料"
+
+    item.start_keyword_edit()
+    edit.setText("别的")
+    QTest.keyClick(edit, Qt.Key_Escape)
+    QTest.qWait(20)
+    assert store.get(task.id).link_keyword == "资料"
+    assert not edit.isVisible()
+    assert item.keyword.text() == "资料"
+    w.close()
+
+
+def test_ctrl_hover_switches_path_text_cursor(app, monkeypatch, tmp_path):
+    """链接行文字:按住 Ctrl 悬停切手形指针,松开或移出恢复 I 形。"""
+    target = tmp_path / "hover.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    label = w._active_items[task.id].label
+    assert label.cursor().shape() == Qt.IBeamCursor
+
+    def hover(mods):
+        event = QMouseEvent(
+            QEvent.MouseMove, QPointF(5, 5), QPointF(5, 5),
+            Qt.NoButton, Qt.NoButton, mods,
+        )
+        QApplication.sendEvent(label, event)
+
+    hover(Qt.ControlModifier)
+    assert label.cursor().shape() == Qt.PointingHandCursor
+    hover(Qt.NoModifier)
+    assert label.cursor().shape() == Qt.IBeamCursor
+
+    hover(Qt.ControlModifier)
+    QApplication.sendEvent(label, QEvent(QEvent.Leave))
+    assert label.cursor().shape() == Qt.IBeamCursor
+    w.close()
+
+
+def test_ctrl_press_while_hovering_switches_cursor_without_move(
+    app, monkeypatch, tmp_path,
+):
+    """鼠标不动时按下/松开 Ctrl,光标也应立即切换(应用级按键监听)。"""
+    from PySide6.QtGui import QKeyEvent
+
+    target = tmp_path / "key.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    label = w._active_items[task.id].label
+    QApplication.sendEvent(
+        label, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)),
+    )
+    assert label.cursor().shape() == Qt.IBeamCursor
+
+    QApplication.sendEvent(
+        label, QKeyEvent(QEvent.KeyPress, Qt.Key_Control, Qt.ControlModifier),
+    )
+    assert label.cursor().shape() == Qt.PointingHandCursor
+
+    QApplication.sendEvent(
+        label, QKeyEvent(QEvent.KeyRelease, Qt.Key_Control, Qt.NoModifier),
+    )
+    assert label.cursor().shape() == Qt.IBeamCursor
+
+    QApplication.sendEvent(label, QEvent(QEvent.Leave))
+    w.close()
+
+
+def test_click_on_keyword_chip_opens_link(app, monkeypatch, tmp_path):
+    """关键词标签是打开入口:普通单击直接打开,光标常显手形。"""
+    target = tmp_path / "chip.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    store.set_link_keyword(task.id, "资料")
+    item = w._active_items[task.id]
+    item.refresh_link_keyword()
+    QTest.qWait(20)
+    assert item.keyword.isVisible()
+    assert item.keyword.cursor().shape() == Qt.PointingHandCursor
+
+    QTest.mouseClick(item.keyword, Qt.LeftButton)
+    assert [Path(u.toLocalFile()) for u in opened] == [target]
     w.close()
 
 
@@ -2529,12 +2784,51 @@ def test_privacy_mode_hides_open_button(app, monkeypatch, tmp_path):
     w.set_text_hidden(True)
     app.processEvents()
     assert item._open_path is None
-    assert item.dot._openable is False
+    assert item.dot._openable is True   # 全局隐私不改圆点画法,仍是小旗
     assert not item.open_btn.isVisible()
+    assert item.star.isVisible() is False   # 链接行隐私态也不显示星标
     assert not item.label.font().underline()
 
     w.set_text_hidden(False)
     app.processEvents()
+    assert item.open_btn.isVisible()
+    w.close()
+
+
+def test_per_task_private_hides_row_and_persists(app, monkeypatch, tmp_path):
+    """单条隐私:遮罩展示、圆点仍是小旗、持久化到 JSON,与全局隐私互不影响。"""
+    from sticky_tasks.task_store import TaskStore
+
+    target = tmp_path / "own.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+    assert item.label.text() != "•••"
+
+    item._toggle_private()
+    QTest.qWait(20)
+    assert store.get(task.id).private is True
+    assert item.label.text() == "•••"
+    assert item._open_path is None
+    assert item.dot._openable is True
+    assert not item.open_btn.isVisible()
+    assert item.star.isVisible() is False
+
+    # 全局隐私开关不影响单条状态
+    w.set_text_hidden(True)
+    app.processEvents()
+    w.set_text_hidden(False)
+    app.processEvents()
+    assert store.get(task.id).private is True
+    assert item.label.text() == "•••"
+
+    # 重启后仍隐藏(JSON 持久化)
+    assert TaskStore(tmp_path / "tasks.json").get(task.id).private is True
+
+    item._toggle_private()
+    app.processEvents()
+    assert store.get(task.id).private is False
+    assert item._open_path == str(target)
     assert item.open_btn.isVisible()
     w.close()
 
@@ -2565,6 +2859,15 @@ def test_editing_text_into_path_shows_open_button(app, monkeypatch, tmp_path):
     item._on_editing_finished()
     app.processEvents()
     assert item.open_btn.isVisible()
+    assert item.label.wordWrap() is False
+
+    item.start_edit()
+    item.edit.setPlainText("买牛奶")
+    item._on_editing_finished()
+    app.processEvents()
+    assert not item.open_btn.isVisible()
+    assert item.label.wordWrap() is True
+    assert item.label.toolTip() == ""
     w.close()
 
 
