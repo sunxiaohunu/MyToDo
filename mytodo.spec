@@ -13,6 +13,7 @@
 # 每日格言的 md 词库跟随 sticky_tasks 包,按 sys._MEIPASS/sticky_tasks/ 定位
 datas = [
     ("assets/icon.ico", "assets"),
+    ("sticky_tasks/folder.png", "sticky_tasks"),
     ("sticky_tasks/quotes_zh.md", "sticky_tasks"),
     ("sticky_tasks/quotes_en.md", "sticky_tasks"),
 ]

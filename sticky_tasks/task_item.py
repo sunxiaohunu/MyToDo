@@ -2,6 +2,8 @@
 
 import math
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -15,6 +17,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QCursor, QTextCursor, QTextLayout, QTextOption, QPainter, QColor, QPen,
     QFont, QPainterPath, QPainterPathStroker, QPolygonF, QDesktopServices,
+    QPixmap,
 )
 
 from .app_settings import Theme
@@ -41,6 +44,41 @@ def local_path_target(text):
         return candidate if Path(candidate).exists() else None
     except OSError:
         return None
+
+
+_FOLDER_GLYPHS = {}
+
+
+def _folder_icon_path():
+    """文件夹图标资源:打包态在 _MEIPASS/sticky_tasks/,源码态在包目录旁。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "sticky_tasks" / "folder.png"
+    return Path(__file__).resolve().parent / "folder.png"
+
+
+def folder_glyph(color, extent, dpr=1.0):
+    """把白色参考图染成主题色,返回按 dpr 缩放的 QPixmap;资源缺失返回 None。"""
+    key = (color.rgba(), extent, round(dpr, 2))
+    if key in _FOLDER_GLYPHS:
+        return _FOLDER_GLYPHS[key]
+    source = QPixmap(str(_folder_icon_path()))
+    if source.isNull():
+        return None
+    side = max(2, int(round(extent * dpr)))
+    scaled = source.scaled(
+        side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation,
+    )
+    glyph = QPixmap(scaled.size())
+    glyph.fill(Qt.transparent)
+    qp = QPainter(glyph)
+    qp.drawPixmap(0, 0, scaled)
+    qp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    qp.fillRect(glyph.rect(), color)
+    qp.end()
+    glyph.setDevicePixelRatio(dpr)
+    _FOLDER_GLYPHS[key] = glyph
+    return glyph
 
 
 CHILD_INDENT = 16  # 子项相对父项的缩进宽度(与父项圆点直径同量级)
@@ -532,21 +570,32 @@ class StarButton(QWidget):
 
 
 class OpenButton(QWidget):
-    """行尾的打开符号:任务是一条存在的本机路径时出现,点击用系统默认方式打开。"""
+    """行内的打开符号:路径行出现,点击用系统默认方式打开。
+
+    路径指向文件时画锁链,指向文件夹时画文件夹图标;文件行另有一个
+    同款按钮负责"打开所在文件夹"。
+    """
 
     clicked = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, kind="link"):
         super().__init__(parent)
         self.setFixedSize(16, 16)
         self.setFocusPolicy(Qt.NoFocus)
         self._available = False
         self._hovered = False
+        self._kind = kind
         self._color = QColor("#8e9099")
         self._accent_color = QColor("#5ea0ff")
         self.setToolTip(t("task.open"))
         self.setVisible(False)
         self.setMouseTracking(True)
+
+    def set_kind(self, kind):
+        if kind == self._kind:
+            return
+        self._kind = kind
+        self.update()
 
     def set_theme(self, theme: Theme):
         self._color = theme.icon_color
@@ -587,9 +636,18 @@ class OpenButton(QWidget):
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.translate(self.width() / 2, self.height() / 2)
+        if self._kind == "folder":
+            self._paint_folder(p, color)
+        else:
+            self._paint_chain(p)
+        p.end()
+
+    @staticmethod
+    def _paint_chain(p):
+        """锁链:两节链环互扣。前环整段连续;后环在前环描边穿过的地方
+        断开,看起来像从环里穿过去,而不是两个并排相切的圈。"""
+        p.save()
         p.rotate(-45)
-        # 锁链:两节链环互扣。前环整段连续;后环在前环描边穿过的地方
-        # 断开,看起来像从环里穿过去,而不是两个并排相切的圈。
         back = QPainterPath()
         back.addRoundedRect(QRectF(-6.4, -2.2, 7.6, 4.4), 2.2, 2.2)
         front = QPainterPath()
@@ -604,7 +662,31 @@ class OpenButton(QWidget):
         p.drawPath(back)
         p.restore()
         p.drawPath(front)
-        p.end()
+        p.restore()
+
+    def _paint_folder(self, p, color):
+        """文件夹:使用包内参考图,按主题色染色,视觉尺寸与锁链相近。"""
+        dpr = self.devicePixelRatioF()
+        glyph = folder_glyph(color, self.width(), dpr)
+        if glyph is not None:
+            p.drawPixmap(
+                QPointF(
+                    -glyph.width() / (2 * dpr),
+                    -glyph.height() / (2 * dpr),
+                ),
+                glyph,
+            )
+            return
+        # 资源缺失时退回手绘轮廓,行内位置不变
+        body = QPainterPath()
+        body.addRoundedRect(QRectF(-6.0, -1.8, 12.0, 6.4), 1.6, 1.6)
+        tab = QPainterPath()
+        tab.moveTo(-6.0, -1.8)
+        tab.lineTo(-6.0, -4.0)
+        tab.lineTo(-2.6, -4.0)
+        tab.lineTo(-1.2, -1.8)
+        p.drawPath(tab)
+        p.drawPath(body)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self._available:
@@ -737,6 +819,7 @@ class TaskItem(QWidget):
         self._attention = bool(task.attention) and not self._completed
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
         self._open_path = None     # 整条文本是本机存在的路径时,为可打开的行
+        self._open_is_dir = False  # 目标是否文件夹:决定主图标画文件夹还是锁链
         self._link_row = False     # 原文是否链接行(不受隐私遮蔽影响,星标按它判断)
         self._hovered = False
         self._level = task.level          # 0 = 顶层,1 = 子项
@@ -814,6 +897,11 @@ class TaskItem(QWidget):
         self.open_btn = OpenButton()
         self.open_btn.clicked.connect(self._on_open_clicked)
 
+        # 文件行的第二个入口:打开文件所在文件夹;目录行只有主图标,不重复出现
+        self.folder_btn = OpenButton(kind="folder")
+        self.folder_btn.setToolTip(t("task.reveal_folder"))
+        self.folder_btn.clicked.connect(self._on_reveal_folder)
+
         # 展示页:文字 + 星标 + 打开符号 + 行尾余量。文字行内有图标时,
         # 文字按内容宽度靠左排(放不下时照常换行),余量由拉伸项吃掉,
         # 图标才能贴着文字末尾而不是飘到行尾。
@@ -825,6 +913,7 @@ class TaskItem(QWidget):
         # 平衡宽度),没有拉伸因子布局会按那个窄宽度排,行高就按错误宽度算。
         text_row.addWidget(self.label, 1)
         text_row.addWidget(self.open_btn)
+        text_row.addWidget(self.folder_btn)
         self._row_spacer = QSpacerItem(
             0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
         text_row.addItem(self._row_spacer)
@@ -1002,8 +1091,16 @@ class TaskItem(QWidget):
         # 打开",不随隐私开关变化
         self._link_row = bool(target)
         self._open_path = None if self._content_hidden else target
+        self._open_is_dir = (
+            bool(self._open_path) and Path(self._open_path).is_dir()
+        )
         openable = bool(target)
+        self.open_btn.set_kind("folder" if self._open_is_dir else "link")
+        self.open_btn.setToolTip(
+            t("task.open_folder") if self._open_is_dir else t("task.open"))
         self.open_btn.set_available(bool(self._open_path))
+        self.folder_btn.set_available(
+            bool(self._open_path) and not self._open_is_dir)
         self.dot.set_openable(openable)
         self._sync_star()   # 链接行不叠加星标,可用性跟着可打开状态走
         self._apply_link_label()
@@ -1033,6 +1130,21 @@ class TaskItem(QWidget):
         if not self._open_path:
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(self._open_path))
+
+    def _on_reveal_folder(self):
+        """打开文件所在目录,并在资源管理器里选中该文件;仅文件行出现这个入口。"""
+        if not self._open_path:
+            return
+        if sys.platform == "win32":
+            try:
+                # 不能用列表参数:subprocess 会把 /select, 和路径整体加引号,
+                # explorer 认不出来;拼成一条 /select,"路径" 才带选中效果
+                subprocess.Popen(f'explorer /select,"{self._open_path}"')
+                return
+            except OSError:
+                pass
+        parent = Path(self._open_path).parent
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
 
     def _apply_link_label(self):
         """链接行单行展示,超宽时由 _fit_label_height 做中部省略;
@@ -1264,6 +1376,7 @@ class TaskItem(QWidget):
         self.plus.set_theme(theme)
         self.star.set_theme(theme)
         self.open_btn.set_theme(theme)
+        self.folder_btn.set_theme(theme)
         self._apply_text_style()   # 完成行的淡色按新主题文字色重算
         self._apply_label_weight()
         self._schedule_fit_height()
@@ -1369,6 +1482,9 @@ class TaskItem(QWidget):
             elif (self.task.link_keyword or "").strip():
                 space += self.keyword.sizeHint().width() + OPEN_GAP
             space += self.open_btn.width() + 2 * OPEN_GAP
+            if not self._open_is_dir:
+                # 文件行多一个"打开所在文件夹"按钮,夹在主图标和行尾余量之间
+                space += self.folder_btn.width() + OPEN_GAP
         return space
 
     def _fit_label_height(self):
