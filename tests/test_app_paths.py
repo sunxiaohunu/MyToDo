@@ -19,11 +19,31 @@ def test_packaged_run_uses_executable_directory(monkeypatch, tmp_path):
 
 
 def test_data_dir_under_appdata(monkeypatch, tmp_path):
-    """用户数据目录在 %APPDATA%\\MyToDo,与安装目录解耦。"""
+    """用户数据目录在 %APPDATA%\\Just Do It,与安装目录解耦。"""
     monkeypatch.setenv("APPDATA", str(tmp_path))
     # 程序目录旁无旧数据,不产生迁移
     monkeypatch.setattr(app_paths, "software_dir", lambda: tmp_path / "prog")
-    assert data_dir() == tmp_path / "MyToDo"
+    assert data_dir() == tmp_path / "Just Do It"
+
+
+def test_migrates_old_appdata_dir_once(monkeypatch, tmp_path):
+    """改名前的 %APPDATA%\\MyToDo 数据在首次启动时复制到新目录。"""
+    appdata = tmp_path / "appdata"
+    old = appdata / "MyToDo"
+    old.mkdir(parents=True)
+    (old / "tasks.json").write_text("[3]", encoding="utf-8")
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setattr(app_paths, "software_dir", lambda: tmp_path / "prog")
+
+    target = data_dir()
+    assert target == appdata / "Just Do It"
+    assert (target / "tasks.json").read_text(encoding="utf-8") == "[3]"
+    assert (old / "tasks.json").exists()  # 只复制,不删旧文件
+
+    # 新目录已有数据后不再覆盖
+    (target / "tasks.json").write_text("[4]", encoding="utf-8")
+    data_dir()
+    assert (target / "tasks.json").read_text(encoding="utf-8") == "[4]"
 
 
 def test_migrates_legacy_portable_data_once(monkeypatch, tmp_path):

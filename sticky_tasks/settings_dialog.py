@@ -7,7 +7,7 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFrame,
     QColorDialog, QComboBox, QSlider, QSpinBox, QCompleter,
-    QAbstractSpinBox, QLineEdit, QMessageBox,
+    QAbstractSpinBox, QLineEdit, QMessageBox, QCheckBox,
     QApplication,
 )
 # 注:QCompleter 仅用其枚举常量配置 combo 内置补全器,不另建实例
@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, Signal, QEvent
 from PySide6.QtGui import QColor, QCursor, QFontDatabase
 
 from . import APP_NAME, APP_VERSION
-from . import dialogs
+from . import autostart, dialogs
 from .app_settings import AppSettings, MIN_BG_OPACITY
 from .i18n import LANG_EN, LANG_ZH, set_language, t
 from .restart import restart_app
@@ -69,6 +69,7 @@ QSpinBox {
     font-size: 12px;
 }
 QSpinBox::up-button, QSpinBox::down-button { width: 16px; }
+QCheckBox { color: #c8c8d2; font-size: 12px; spacing: 6px; }
 QComboBox {
     background: rgba(255,255,255,8);
     border: 1px solid rgba(255,255,255,20);
@@ -138,7 +139,27 @@ class SettingsWindow(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._align_bottom_to_parent()
         self._clamp_to_screen()
+
+    def _align_bottom_to_parent(self):
+        """设置窗下沿与便签可见下沿平齐。
+
+        便签是无边框半透明窗口,四周留了 8px 透明边距,可见卡片
+        比窗口矩形内缩;对齐要用容器底边,而不是窗口矩形底边。
+        """
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        container = getattr(parent, "container", None)
+        if container is not None:
+            bottom = container.mapToGlobal(container.rect().bottomLeft()).y()
+        else:
+            bottom = parent.frameGeometry().bottom()
+        frame = self.frameGeometry()
+        y = bottom - frame.height() + 1
+        if y != frame.y():
+            self.move(frame.x(), y)
 
     def _clamp_to_screen(self):
         """把窗口收回到当前屏幕的可用区域内。
@@ -292,8 +313,17 @@ class SettingsWindow(QWidget):
 
         root.addWidget(self._separator())
 
-        # ---- 查看历史任务(右对齐) ----
+        # ---- 开机自启(注册表 Run 项,默认关闭) + 查看历史任务 ----
         btn_row = QHBoxLayout()
+        self._startup_check = QCheckBox(t("settings.launch_at_startup"))
+        self._startup_check.setCursor(QCursor(Qt.PointingHandCursor))
+        if autostart.supported():
+            self._startup_check.setChecked(autostart.is_enabled())
+            self._startup_check.toggled.connect(self._on_startup_toggled)
+        else:
+            self._startup_check.setEnabled(False)
+            self._startup_check.setToolTip(t("settings.startup_unsupported"))
+        btn_row.addWidget(self._startup_check)
         btn_row.addStretch()
         history_btn = QPushButton(t("settings.history_btn"))
         history_btn.setObjectName("actionBtn")
@@ -444,6 +474,15 @@ class SettingsWindow(QWidget):
         if match:
             self._settings.font_family = match
             self.changed.emit()
+
+    def _on_startup_toggled(self, checked):
+        if autostart.set_enabled(checked):
+            return
+        # 写注册表失败:勾选状态回退,别让用户以为已生效
+        self._startup_check.blockSignals(True)
+        self._startup_check.setChecked(not checked)
+        self._startup_check.blockSignals(False)
+        dialogs.warning(self, APP_NAME, t("settings.startup_failed"))
 
     def _on_size_changed(self, val):
         self._emit_changed()

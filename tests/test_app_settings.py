@@ -227,6 +227,50 @@ def test_language_confirm_restart_now_calls_restart(app, monkeypatch):
     set_language("zh")
 
 
+def test_startup_checkbox_reflects_and_writes_registry(app, monkeypatch):
+    from sticky_tasks import settings_dialog
+
+    calls = []
+    monkeypatch.setattr(settings_dialog.autostart, "supported", lambda: True)
+    monkeypatch.setattr(settings_dialog.autostart, "is_enabled", lambda: True)
+    monkeypatch.setattr(
+        settings_dialog.autostart, "set_enabled",
+        lambda value: calls.append(value) or True,
+    )
+    window = SettingsWindow(AppSettings())
+    assert window._startup_check.isChecked() is True
+
+    window._startup_check.setChecked(False)
+    assert calls == [False]
+
+
+def test_startup_checkbox_reverts_when_registry_write_fails(app, monkeypatch):
+    from sticky_tasks import settings_dialog
+
+    warnings = []
+    monkeypatch.setattr(settings_dialog.autostart, "supported", lambda: True)
+    monkeypatch.setattr(settings_dialog.autostart, "is_enabled", lambda: False)
+    monkeypatch.setattr(settings_dialog.autostart, "set_enabled", lambda value: False)
+    monkeypatch.setattr(
+        settings_dialog.dialogs, "warning",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    window = SettingsWindow(AppSettings())
+    window._startup_check.setChecked(True)
+
+    assert window._startup_check.isChecked() is False
+    assert len(warnings) == 1
+
+
+def test_startup_checkbox_disabled_off_windows(app, monkeypatch):
+    from sticky_tasks import settings_dialog
+
+    monkeypatch.setattr(settings_dialog.autostart, "supported", lambda: False)
+    window = SettingsWindow(AppSettings())
+    assert window._startup_check.isEnabled() is False
+    assert window._startup_check.isChecked() is False
+
+
 def test_settings_window_clamped_into_screen(app):
     """被系统摆到屏幕外(左下或右下)时,显示后自动收回可用区域。"""
     window = SettingsWindow(AppSettings())

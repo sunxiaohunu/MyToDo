@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,25 @@ from .json_io import atomic_write_text
 # 最多两层:顶层任务 + 一层子任务。再深在窄便签里排版会挤成一团。
 MAX_DEPTH = 2
 
+IMAGE_DIR_NAME = "images"  # 截图目录,与 tasks.json 同级
+MAX_IMAGES = 9             # 每个任务最多保存的截图张数
+
+
+def _unlink_quietly(path):
+    """删除附属文件;不存在或没权限都不抛,不能因此影响任务数据。"""
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _rmtree_quietly(path):
+    """删除任务自己的截图目录;失败不抛,数据文件写入不受影响。"""
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
 
 class Task:
     """单个任务。"""
@@ -32,7 +52,8 @@ class Task:
         self, id, text, completed=False, created_at=None, completed_at=None,
         deleted=False, deleted_at=None, parent_id=None, collapsed=False,
         page_id=None, starred=False, attention=False,
-        link_keyword="", private=False,
+        link_keyword="", private=False, link_private=False,
+        images=None, image="",
     ):
         self.id = id
         self.text = text
@@ -48,6 +69,10 @@ class Task:
         self.attention = bool(attention)     # 关注标记:未完成但要留意
         self.link_keyword = link_keyword or ""  # 链接行的自定义关键词(仅展示)
         self.private = bool(private)         # 单条隐私:内容以掩码展示,不影响其他任务
+        self.link_private = bool(link_private)  # 链接隐私:只收起链接入口,文字照常展示
+        self.images = list(images or [])     # 截图相对路径列表,按粘贴顺序
+        if not self.images and image:
+            self.images = [image]            # 旧版单图字段迁移成一项
 
     def to_dict(self):
         return {
@@ -65,10 +90,18 @@ class Task:
             "attention": self.attention,
             "link_keyword": self.link_keyword,
             "private": self.private,
+            "link_private": self.link_private,
+            "images": list(self.images),
         }
 
     @classmethod
     def from_dict(cls, d):
+        raw_images = d.get("images")
+        if not isinstance(raw_images, list):
+            raw_images = [d["image"]] if d.get("image") else []
+        images = [
+            p for p in raw_images if isinstance(p, str) and p.strip()
+        ]
         return cls(
             id=d["id"],
             text=d.get("text", ""),
@@ -84,6 +117,8 @@ class Task:
             attention=d.get("attention", False),
             link_keyword=d.get("link_keyword") or "",
             private=d.get("private", False),
+            link_private=d.get("link_private", False),
+            images=images,
         )
 
     @property
@@ -234,8 +269,11 @@ class TaskStore:
         )
 
     def history_tasks(self):
-        """返回已完成或已删除任务，最近发生变更的排在前面。"""
-        tasks = [t for t in self.tasks if t.completed or t.deleted]
+        """返回已删除的任务,最近删除的排在前面。
+
+        已完成但仍留在主列表里的任务不算历史;只有删除才进历史。
+        """
+        tasks = [t for t in self.tasks if t.deleted]
         return sorted(
             tasks,
             key=lambda t: t.deleted_at or t.completed_at or t.created_at or "",
@@ -467,15 +505,10 @@ class TaskStore:
             page_id = self.current_page_id
         task = Task(id=str(uuid.uuid4()), text=text, parent_id=parent_id, page_id=page_id)
         if parent_id is None:
-            # 新顶层任务排在当前页未完成任务的末尾,已完成/已删除的行之后;
-            # 页内没有未完成任务时直接追加。
+            # 新顶层任务追加到当前页所有条目之后,紧挨列表最下方那条
             index = len(self.tasks)
             for i, other in enumerate(self.tasks):
-                if (
-                    other.page_id == page_id
-                    and not other.completed
-                    and not other.deleted
-                ):
+                if other.page_id == page_id:
                     index = i + 1
             self.tasks.insert(index, task)
         else:
@@ -512,6 +545,89 @@ class TaskStore:
             return
         t.private = bool(private)
         self.save()
+
+    def set_link_private(self, task_id, link_private):
+        """设置链接行的链接隐私:只收起打开入口,文字照常展示。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        t.link_private = bool(link_private)
+        self.save()
+
+    # ---- 截图 ----
+    def _image_abs(self, rel):
+        """截图相对路径转绝对路径;必须落在数据目录内,防止脏数据越界。"""
+        name = (rel or "").strip().replace("\\", "/")
+        if not name:
+            return None
+        base = self.path.parent.resolve()
+        path = (base / name).resolve()
+        if base not in path.parents:
+            return None
+        return path
+
+    @staticmethod
+    def _image_dir_name(task_id):
+        """每个任务一个截图子目录,目录名用任务 id 并把非法字符换掉。"""
+        safe = "".join(
+            c if c.isalnum() or c in "-_." else "_" for c in str(task_id)
+        )
+        return f"{IMAGE_DIR_NAME}/{safe}"
+
+    def image_files(self, task):
+        """任务现有截图 [(相对路径, 绝对路径)],文件被手工删掉的不算。"""
+        found = []
+        for rel in getattr(task, "images", []):
+            path = self._image_abs(rel)
+            if path is not None and path.is_file():
+                found.append((rel, path))
+        return found
+
+    def append_image(self, task_id, data):
+        """把粘贴的截图追加为一张 PNG;超过上限或写盘失败返回 False。"""
+        task = self.get(task_id)
+        if task is None or not data or len(task.images) >= MAX_IMAGES:
+            return False
+        rel = f"{self._image_dir_name(task_id)}/{uuid.uuid4().hex}.png"
+        try:
+            target = self.path.parent / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bytes(data))
+        except OSError:
+            return False
+        task.images.append(rel)
+        self.save()
+        return True
+
+    def remove_image(self, task_id, rel):
+        """移除指定的一张截图;删文件后顺手清掉空目录。"""
+        task = self.get(task_id)
+        if task is None or rel not in task.images:
+            return False
+        path = self._image_abs(rel)
+        if path is not None:
+            _unlink_quietly(path)
+            try:
+                path.parent.rmdir()   # 只剩这一张时目录随之为空
+            except OSError:
+                pass
+        task.images.remove(rel)
+        self.save()
+        return True
+
+    def clear_images(self, task_id):
+        """清空任务的全部截图:整目录删除。"""
+        task = self.get(task_id)
+        if task is None or not task.images:
+            return False
+        for rel in task.images:
+            path = self._image_abs(rel)
+            if path is not None:
+                _unlink_quietly(path)
+        _rmtree_quietly(self.path.parent / self._image_dir_name(task_id))
+        task.images = []
+        self.save()
+        return True
 
     def set_attention(self, task_id, attention):
         """设置/取消任务的关注标记;已完成的任务不接受关注标记。"""
@@ -638,15 +754,50 @@ class TaskStore:
             ids.update(child.id for child in self.descendants(task_id))
         removed = [task for task in self.tasks if task.id in ids]
         if removed:
+            for task in removed:
+                for rel in getattr(task, "images", []):
+                    path = self._image_abs(rel)
+                    if path is not None:
+                        _unlink_quietly(path)
+                _rmtree_quietly(
+                    self.path.parent / self._image_dir_name(task.id))
             self.tasks = [task for task in self.tasks if task.id not in ids]
             self.save()
         return removed
+
+    def append_pages(self, tasks, pages):
+        """把导入的任务按页追加到现有数据末尾,现有任务与历史保持不变。
+
+        导入的页 id 由 markdown_pages 新生成,不会与现有页冲突;导入完成
+        后切到第一个导入页,方便直接看到新内容。
+        """
+        if not tasks or not pages:
+            return
+        self.tasks.extend(tasks)
+        self.pages.extend(pages)
+        self.current_page = pages[0]
+        self._normalize_tree()
+        self.save()
 
     def replace_tasks(self, tasks, pages=None):
         """用一批新任务整体替换现有数据(从 Markdown 加载),只落盘一次。
 
         pages 给出时连页结构一起替换(没有则沿用当前页结构)。
         """
+        keep = {
+            rel for t in tasks for rel in getattr(t, "images", [])
+        }
+        for old in self.tasks:
+            for rel in getattr(old, "images", []):
+                if rel in keep:
+                    continue
+                path = self._image_abs(rel)
+                if path is not None:
+                    _unlink_quietly(path)
+            try:
+                (self.path.parent / self._image_dir_name(old.id)).rmdir()
+            except OSError:
+                pass
         self.tasks = list(tasks)
         if pages is not None:
             self.pages = list(pages)

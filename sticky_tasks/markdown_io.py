@@ -2,7 +2,7 @@
 
 导出格式(加载时只认复选框行和页标题,其余标题、说明可以随手改或删):
 
-    # MyToDo 任务清单
+    # Just Do It 任务清单
 
     导出日期:2026-12-03 周三
 
@@ -22,8 +22,9 @@
 ! 表示"未完成但需关注";加载时识别并还原对应状态。
 星标任务在复选框标记后带 "⭐ " 前缀,加载时识别并去掉。
 单条隐私任务同样带 "🔒 " 前缀,加载时识别并还原隐藏状态。
-带自定义关键词的链接行写成 "关键词 | 绝对路径"(如 `报告 | C:\a.md`),
-加载时只有 " | " 右侧是绝对路径形状才拆成关键词 + 路径。
+带自定义关键词的链接行写成 "关键词 | 链接"(如 `报告 | C:\a.md`、
+`资料 | https://example.com`),加载时只有 " | " 右侧是绝对路径或
+http(s) 网址形状才拆成关键词 + 链接。
 页标题按“第 N 页 / Page N”识别;没有页标题的旧文件整体落到第 1 页。
 """
 
@@ -40,9 +41,12 @@ _CHECKBOX = re.compile(r"^([ \t]*)[-*]\s*\[([ xX!])\]\s*(.*)$")
 _STAR_PREFIX = "⭐ "
 _PRIVATE_PREFIX = "🔒 "
 _ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
-# "关键词 | 绝对路径":右侧必须以盘符/UNC/POSIX 绝对路径开头才拆
+_WEB_URL = re.compile(r"^https?://", re.IGNORECASE)
+# "关键词 | 链接":右侧必须以盘符/UNC/POSIX 绝对路径或 http(s) 网址开头才拆
 _KEYWORD_LINE = re.compile(
-    r"^(?P<kw>.+?)\s*\|\s*(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/).*)$"
+    r"^(?P<kw>.+?)\s*\|\s*"
+    r"(?P<link>(?:[A-Za-z]:[\\/]|\\\\|/|https?://).*)$",
+    re.IGNORECASE,
 )
 _PAGE_HEADING = re.compile(
     r"^#{1,6}\s*(?:第\s*(\d+)\s*页|page\s*(\d+))\s*$", re.IGNORECASE,
@@ -68,7 +72,9 @@ def _checkbox_line(task: Task, indent: bool) -> str:
     private = _PRIVATE_PREFIX if task.private else ""
     body = task.text
     keyword = (task.link_keyword or "").strip()
-    if keyword and _ABS_PATH.match(body.strip()):
+    if keyword and (
+        _ABS_PATH.match(body.strip()) or _WEB_URL.match(body.strip())
+    ):
         body = f"{keyword} | {body}"
     return f"{prefix}- [{mark}] {star}{private}{body}".rstrip()
 
@@ -160,7 +166,7 @@ def markdown_pages(text: str, now: datetime | None = None):
         keyword_line = _KEYWORD_LINE.match(label)
         if keyword_line:
             keyword = keyword_line.group("kw").strip()
-            label = keyword_line.group("path").strip()
+            label = keyword_line.group("link").strip()
         if not label:
             continue
         task = Task(

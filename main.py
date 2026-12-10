@@ -1,7 +1,8 @@
-"""MyToDo 桌面任务便签 —— 入口。
+"""Just Do It 桌面任务便签 —— 入口。
 
 运行:python main.py
-数据存于 %APPDATA%\\MyToDo(旧便携版 .sticky_tasks 的数据首次启动时自动迁入)。
+数据存于 %APPDATA%\\Just Do It(旧便携版 .sticky_tasks 或旧目录 MyToDo
+的数据首次启动时自动迁入)。
 """
 
 import os

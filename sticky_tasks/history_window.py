@@ -1,4 +1,4 @@
-"""历史任务窗口:批量恢复或永久删除已完成/已删除任务。"""
+"""历史任务窗口:批量恢复或永久删除已删除任务。"""
 
 from datetime import datetime
 
@@ -117,7 +117,7 @@ class HistoryWindow(QWidget):
         # 先在 store 里建一次 id -> task 索引,避免逐行 get() 把刷新拖成 O(n²)
         by_id = {task.id: task for task in self.store.tasks}
         for task in tasks:
-            status = "已删除" if task.deleted else "已完成"
+            status = "已删除"
             stamp = task.deleted_at or task.completed_at or task.created_at
             text = task.text or "(空任务)"
             if self._text_hidden and task.text:

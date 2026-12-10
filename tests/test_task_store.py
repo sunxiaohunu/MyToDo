@@ -118,6 +118,31 @@ def test_deleted_task_can_be_restored_from_history(tmp_path):
     assert [item.id for item in store.active_tasks()] == [first.id, second.id]
 
 
+def test_completed_tasks_do_not_enter_history(tmp_path):
+    """已完成但仍显示在主列表的任务不算历史,删除后才进历史。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    completed = store.add("已完成")
+    deleted = store.add("已删除")
+
+    store.complete(completed.id)
+    store.delete(deleted.id)
+
+    assert store.history_tasks() == [deleted]
+
+
+def test_deleted_completed_task_enters_history(tmp_path):
+    """完成后又被删除的任务仍进历史,恢复后回到未完成状态。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("做完再删")
+    store.complete(task.id)
+    store.delete(task.id)
+
+    assert store.history_tasks() == [task]
+    store.restore_many([task.id])
+    assert task.completed is False
+    assert task.deleted is False
+
+
 def test_history_can_be_permanently_deleted_in_batch(tmp_path):
     store = TaskStore(tmp_path / "tasks.json")
     completed = store.add("已完成")
@@ -126,10 +151,10 @@ def test_history_can_be_permanently_deleted_in_batch(tmp_path):
     store.complete(completed.id)
     store.delete(deleted.id)
 
-    removed = store.permanent_delete([completed.id, deleted.id])
+    removed = store.permanent_delete([deleted.id])
 
-    assert {task.id for task in removed} == {completed.id, deleted.id}
-    assert store.tasks == [active]
+    assert [task.id for task in removed] == [deleted.id]
+    assert store.tasks == [completed, active]
 
 
 def test_deleted_state_persists_roundtrip(tmp_path):
@@ -166,8 +191,8 @@ def test_empty_text_allowed(tmp_path):
     assert store.get(t.id) is not None  # 空文本任务可以存在(UI 层负责删除)
 
 
-def test_add_places_top_task_after_pending_before_completed(tmp_path):
-    """新增顶层任务排在未完成任务的末尾,已完成的仍在它下面。"""
+def test_add_appends_top_task_at_page_end(tmp_path):
+    """新增顶层任务落在当前页最末一条之后,已完成条目也在它上面。"""
     store = TaskStore(tmp_path / "tasks.json")
     first = store.add("第一")
     done = store.add("已完成")
@@ -175,9 +200,9 @@ def test_add_places_top_task_after_pending_before_completed(tmp_path):
 
     latest = store.add("最新")
 
-    assert [t.id for t in store.tasks] == [first.id, latest.id, done.id]
+    assert [t.id for t in store.tasks] == [first.id, done.id, latest.id]
     assert [t.id for t in store.active_tasks(include_completed=True)] == [
-        first.id, latest.id, done.id,
+        first.id, done.id, latest.id,
     ]
 
 
@@ -191,8 +216,8 @@ def test_add_appends_when_page_has_no_pending_task(tmp_path):
     assert [t.id for t in store.tasks] == [done.id, latest.id]
 
 
-def test_add_inserts_after_pending_children_group(tmp_path):
-    """插在最后一个未完成任务之后,连同它的子项整组让开。"""
+def test_add_appends_after_last_page_task_group(tmp_path):
+    """新任务追加在页内最后一条(含子项整组)之后,不再插到已完成前面。"""
     store = TaskStore(tmp_path / "tasks.json")
     parent = store.add("父")
     child = store.add("子", parent_id=parent.id)
@@ -202,10 +227,10 @@ def test_add_inserts_after_pending_children_group(tmp_path):
     latest = store.add("最新")
 
     assert [t.id for t in store.tasks] == [
-        parent.id, child.id, latest.id, done.id,
+        parent.id, child.id, done.id, latest.id,
     ]
     assert [t.id for t in store.ordered_active(True)] == [
-        parent.id, child.id, latest.id, done.id,
+        parent.id, child.id, done.id, latest.id,
     ]
 
 
@@ -722,6 +747,18 @@ def test_markdown_roundtrip_keeps_private_flag(tmp_path):
     assert loaded[0].starred is True
 
 
+def test_link_private_roundtrip_in_json(tmp_path):
+    """链接隐私单独持久化,与内容隐私互不影响。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add(r"D:\资料\报告.md")
+    store.set_link_private(task.id, True)
+
+    loaded = TaskStore(tmp_path / "tasks.json").get(task.id)
+    assert loaded.link_private is True
+    assert loaded.private is False
+    assert loaded.to_dict()["link_private"] is True
+
+
 def test_markdown_keyword_only_splits_before_absolute_paths(tmp_path):
     """普通文本里出现的 "|" 不会被拆成关键词。"""
     from sticky_tasks.markdown_io import export_markdown, markdown_pages
@@ -735,6 +772,22 @@ def test_markdown_keyword_only_splits_before_absolute_paths(tmp_path):
     plain = store.add("买牛奶")
     store.set_link_keyword(plain.id, "废话")
     assert "- [ ] 买牛奶" in export_markdown(store)
+
+
+def test_markdown_roundtrip_keeps_keyword_before_web_url(tmp_path):
+    """网址链接行带关键词时同样导出 "关键词 | 网址",导入后还原。"""
+    from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("https://example.com/docs")
+    store.set_link_keyword(task.id, "文档")
+
+    text = export_markdown(store)
+    assert "- [ ] 文档 | https://example.com/docs" in text
+
+    loaded = tasks_from_markdown(text)
+    assert loaded[0].text == "https://example.com/docs"
+    assert loaded[0].link_keyword == "文档"
 
 
 def test_markdown_export_import_roundtrip(tmp_path):
@@ -930,6 +983,32 @@ def test_markdown_multipage_roundtrip_keeps_pages_and_empty_page(tmp_path):
     assert imported.ordered_active(page_id=imported.pages[2]) == []
 
 
+def test_append_pages_keeps_existing_tasks_and_history(tmp_path):
+    """导入到新页面只追加页和任务,现有任务与历史保持不变。"""
+    from sticky_tasks.markdown_io import markdown_pages
+
+    store = TaskStore(tmp_path / "tasks.json")
+    keep = store.add("保留")
+    gone = store.add("历史")
+    store.delete(gone.id)
+    old_page = store.current_page_id
+
+    pages, tasks = markdown_pages(
+        "## 第 1 页\n- [ ] 导入甲\n\n## 第 2 页\n- [ ] 导入乙\n")
+    store.append_pages(tasks, pages)
+
+    assert store.get(keep.id) is not None
+    assert store.get(gone.id).deleted is True
+    assert store.pages == [old_page, *pages]
+    assert store.current_page_id == pages[0]
+    assert [
+        t.text for t in store.ordered_active(page_id=pages[0])
+    ] == ["导入甲"]
+    assert [
+        t.text for t in store.ordered_active(page_id=pages[1])
+    ] == ["导入乙"]
+
+
 def test_markdown_heading_numbers_define_page_order():
     from sticky_tasks.markdown_io import markdown_pages
 
@@ -1009,3 +1088,143 @@ def test_markdown_attention_marker_roundtrip(tmp_path):
     assert by_text["需要他人处理"].attention is True
     assert by_text["需要他人处理"].completed is False
     assert by_text["普通任务"].attention is False
+
+# ---- 截图 ----
+def _store_with_images(tmp_path, count=1):
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("带图任务")
+    for index in range(count):
+        assert store.append_image(task.id, b"png-%d" % index) is True
+    return store, task
+
+
+def test_append_image_writes_files_and_persists(tmp_path):
+    path = tmp_path / "tasks.json"
+    store, task = _store_with_images(tmp_path, 2)
+
+    files = store.image_files(store.get(task.id))
+    assert len(files) == 2
+    assert all(p.is_file() for _, p in files)
+    assert [rel for rel, _ in files] == store.get(task.id).images
+    assert all(
+        rel.startswith(f"images/{task.id}/") for rel, _ in files
+    )
+
+    reloaded = TaskStore(path).get(task.id)
+    assert reloaded.images == store.get(task.id).images
+
+
+def test_append_image_rejects_unknown_task_and_empty_data(tmp_path):
+    store, task = _store_with_images(tmp_path)
+    before = list(task.images)
+
+    assert store.append_image("missing", b"data") is False
+    assert store.append_image(task.id, b"") is False
+    assert task.images == before
+
+
+def test_append_image_stops_at_limit(tmp_path):
+    from sticky_tasks.task_store import MAX_IMAGES
+
+    store, task = _store_with_images(tmp_path, MAX_IMAGES)
+    assert len(task.images) == MAX_IMAGES
+    assert store.append_image(task.id, b"extra") is False
+    assert len(task.images) == MAX_IMAGES
+
+
+def test_images_survive_soft_delete_and_restore(tmp_path):
+    store, task = _store_with_images(tmp_path, 2)
+    files = [path for _, path in store.image_files(task)]
+
+    store.delete(task.id)
+    assert all(path.is_file() for path in files)   # 历史里还要能恢复
+
+    store.restore(task.id)
+    assert [path for _, path in store.image_files(task)] == files
+
+
+def test_permanent_delete_removes_image_dirs(tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    parent, first, second = _group(store)
+    assert store.append_image(parent.id, b"parent") is True
+    assert store.append_image(first.id, b"child") is True
+    dirs = {
+        path.parent
+        for task in (parent, first)
+        for _, path in store.image_files(task)
+    }
+
+    store.permanent_delete([parent.id])
+
+    assert all(not path.exists() for path in dirs)
+
+
+def test_remove_image_removes_one_and_keeps_dir_for_others(tmp_path):
+    store, task = _store_with_images(tmp_path, 2)
+    first_rel, first_path = store.image_files(task)[0]
+    _, second_path = store.image_files(task)[1]
+    expected = [rel for rel in task.images if rel != first_rel]
+
+    assert store.remove_image(task.id, first_rel) is True
+
+    assert not first_path.exists()
+    assert second_path.is_file()
+    assert task.images == expected
+    assert store.remove_image(task.id, first_rel) is False
+
+
+def test_clear_images_removes_files_and_dir(tmp_path):
+    store, task = _store_with_images(tmp_path, 3)
+    files = [path for _, path in store.image_files(task)]
+    image_dir = files[0].parent
+
+    assert store.clear_images(task.id) is True
+
+    assert task.images == []
+    assert not image_dir.exists()
+    assert TaskStore(tmp_path / "tasks.json").get(task.id).images == []
+
+
+def test_image_files_skip_missing_files(tmp_path):
+    store, task = _store_with_images(tmp_path, 2)
+    rel, path = store.image_files(task)[0]
+    Path(path).unlink()
+
+    remaining = store.image_files(task)
+    assert [item[0] for item in remaining] == [
+        item for item in task.images if item != rel
+    ]
+
+
+def test_legacy_single_image_field_migrates_to_list(tmp_path):
+    path = tmp_path / "tasks.json"
+    path.write_text(json.dumps([
+        {"id": "t1", "text": "旧图", "image": "images/t1.png"},
+    ]), encoding="utf-8")
+
+    store = TaskStore(path)
+    assert store.get("t1").images == ["images/t1.png"]
+
+    store.save()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["tasks"][0]["images"] == ["images/t1.png"]
+
+
+def test_replace_tasks_cleans_images_not_kept(tmp_path):
+    store, gone = _store_with_images(tmp_path)
+    gone_dir = Path(store.image_files(gone)[0][1]).parent
+
+    kept = store.add("沿用")
+    assert store.append_image(kept.id, b"png") is True
+    kept_file = Path(store.image_files(kept)[0][1])
+
+    store.replace_tasks([kept])
+
+    assert not gone_dir.exists()
+    assert kept_file.is_file()
+
+
+def test_image_path_outside_data_dir_is_rejected(tmp_path):
+    store, task = _store_with_images(tmp_path)
+    assert store._image_abs("../escape.png") is None
+    assert store._image_abs(task.images[0]) is not None

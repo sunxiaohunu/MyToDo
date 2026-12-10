@@ -12,12 +12,12 @@ from PySide6.QtWidgets import (
     QSpacerItem,
 )
 from PySide6.QtCore import (
-    Signal, Qt, QEvent, QTimer, QPoint, QPointF, QRectF, QUrl,
+    Signal, Qt, QEvent, QTimer, QPoint, QPointF, QRectF, QUrl, QBuffer,
 )
 from PySide6.QtGui import (
     QCursor, QTextCursor, QTextLayout, QTextOption, QPainter, QColor, QPen,
     QFont, QPainterPath, QPainterPathStroker, QPolygonF, QDesktopServices,
-    QPixmap,
+    QPixmap, QImage,
 )
 
 from .app_settings import Theme
@@ -28,6 +28,7 @@ ZWSP = "​"  # 零宽空格 U+200B,提供 QLabel 任意字符处的断行点
 TEXT_MASK = "•••"  # 隐藏任务内容时的固定掩码:不泄露字数与行数
 
 _ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
+_WEB_URL = re.compile(r"^https?://", re.IGNORECASE)
 
 
 def local_path_target(text):
@@ -44,6 +45,33 @@ def local_path_target(text):
         return candidate if Path(candidate).exists() else None
     except OSError:
         return None
+
+
+def web_url_target(text):
+    """整条文本是 http/https 网址时返回该网址,否则 None。"""
+    candidate = (text or "").strip()
+    if not candidate or "\n" in candidate or "\r" in candidate:
+        return None
+    if not _WEB_URL.match(candidate):
+        return None
+    url = QUrl(candidate)
+    if not url.isValid() or not url.host():
+        return None
+    return candidate
+
+
+def open_target(text):
+    """整条文本可打开时返回 (目标, 是否网址),否则 None。
+
+    先认存在的本机绝对路径,再认 http/https 网址。
+    """
+    path = local_path_target(text)
+    if path:
+        return path, False
+    url = web_url_target(text)
+    if url:
+        return url, True
+    return None
 
 
 _FOLDER_GLYPHS = {}
@@ -85,24 +113,57 @@ CHILD_INDENT = 16  # 子项相对父项的缩进宽度(与父项圆点直径同�
 OPEN_GAP = 6       # 打开符号与路径文字之间的间距
 KEYWORD_MAX_W = 120  # 链接关键词标签的最大宽度,超出右侧省略
 
-_MENU_QSS = """
-QMenu {
-    background: rgba(40, 41, 46, 245);
-    border: 1px solid rgba(255,255,255,16);
+MENU_BG_ALPHA = 204  # 弹出菜单背景不透明度 80%,固定值,不随主窗口设置变
+
+
+def menu_qss(theme: Theme | None = None) -> str:
+    """按当前主题生成弹出菜单样式:深色主题提亮一档,浅色主题保持浅底。
+
+    菜单背景用固定透明度:菜单面积小、文字要清晰,不跟窗口透明度联动。
+    """
+    theme = theme or Theme()
+    base = theme.bg_color.lighter(118 if theme.is_dark else 106)
+    sep = theme.sep_color
+    accent = theme.accent_color
+    border_a = max(sep.alpha(), 20)
+    line_a = max(sep.alpha(), 24)
+    font_size = max(9, theme.font_size - 1)
+    return f"""
+QMenu {{
+    background: rgba({base.red()}, {base.green()}, {base.blue()}, {MENU_BG_ALPHA});
+    border: 1px solid rgba({sep.red()}, {sep.green()}, {sep.blue()}, {border_a});
     border-radius: 9px;
     padding: 5px;
-}
-QMenu::item {
+}}
+QMenu::item {{
     padding: 6px 22px;
-    color: #e9e9ef;
-    font-size: 12px;
+    color: {theme.text_color.name()};
+    font-size: {font_size}px;
     border-radius: 6px;
-}
-QMenu::item:selected {
-    background: rgba(94, 160, 255, 60);
+}}
+QMenu::item:selected {{
+    background: rgba({accent.red()}, {accent.green()}, {accent.blue()}, 60);
     color: #ffffff;
-}
+}}
+QMenu::separator {{
+    height: 1px;
+    background: rgba({sep.red()}, {sep.green()}, {sep.blue()}, {line_a});
+    margin: 4px 8px;
+}}
 """
+
+
+def style_menu(menu: QMenu, theme: Theme | None = None):
+    """弹出菜单统一外观:主题配色 + 主窗口同款透明度,圆角外保持全透明。
+
+    QMenu 需要 FramelessWindowHint 才会启用逐像素 alpha;只设
+    WA_TranslucentBackground 时圆角外会渲染成黑块。
+    """
+    menu.setStyleSheet(menu_qss(theme))
+    menu.setWindowFlags(
+        menu.windowFlags() | Qt.FramelessWindowHint
+        | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
 
 
 def wrap_for_label(text):
@@ -623,6 +684,8 @@ class OpenButton(QWidget):
         p.translate(self.width() / 2, self.height() / 2)
         if self._kind == "folder":
             self._paint_folder(p, color)
+        elif self._kind == "image":
+            self._paint_image(p)
         else:
             self._paint_chain(p)
         p.end()
@@ -648,6 +711,22 @@ class OpenButton(QWidget):
         p.restore()
         p.drawPath(front)
         p.restore()
+
+    @staticmethod
+    def _paint_image(p):
+        """截图:相框 + 山形折线 + 小太阳,和路径图标同尺寸。"""
+        p.drawRoundedRect(QRectF(-6.5, -5.0, 13.0, 10.0), 2.0, 2.0)
+        mountains = QPainterPath()
+        mountains.moveTo(-4.4, 3.0)
+        mountains.lineTo(-1.4, -0.8)
+        mountains.lineTo(0.8, 1.4)
+        mountains.lineTo(2.4, -0.2)
+        mountains.lineTo(4.6, 3.0)
+        p.drawPath(mountains)
+        color = QColor(p.pen().color())
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(2.5, -2.3), 0.9, 0.9)
 
     def _paint_folder(self, p, color):
         """文件夹:使用包内参考图,按主题色染色,视觉尺寸与锁链相近。"""
@@ -695,7 +774,7 @@ class DragHandle(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(12, 18)
-        self.setCursor(QCursor(Qt.OpenHandCursor))
+        self.setCursor(QCursor(Qt.ArrowCursor))
         self.setFocusPolicy(Qt.NoFocus)
         self.setToolTip(t("task.drag_handle"))
         self._hovered = False
@@ -714,7 +793,6 @@ class DragHandle(QWidget):
         if dragging == self._dragging:
             return
         self._dragging = dragging
-        self.setCursor(QCursor(Qt.ClosedHandCursor if dragging else Qt.OpenHandCursor))
         self.update()
 
     def paintEvent(self, event):
@@ -740,6 +818,8 @@ class DragHandle(QWidget):
 
     def leaveEvent(self, event):
         self._hovered = False
+        if not self._dragging:
+            self.setCursor(QCursor(Qt.ArrowCursor))
         self.update()
         super().leaveEvent(event)
 
@@ -752,6 +832,9 @@ class DragHandle(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.cursor().shape() != Qt.ClosedHandCursor:
+            # 新任务行出现在静止指针下时不立即换手型,真实移动后才提示可拖
+            self.setCursor(QCursor(Qt.ClosedHandCursor))
         if self._dragging:
             self.drag_moved.emit(event.globalPosition().toPoint())
             event.accept()
@@ -767,6 +850,39 @@ class DragHandle(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class TaskEdit(QPlainTextEdit):
+    """任务编辑框:粘贴图片时交给外部落盘,不把图片当文本插进编辑框。"""
+
+    image_pasted = Signal(bytes)
+
+    def insertFromMimeData(self, source):
+        image = self._clipboard_image(source)
+        if image is not None:
+            buffer = QBuffer()
+            buffer.open(QBuffer.WriteOnly)
+            image.save(buffer, "PNG")
+            self.image_pasted.emit(bytes(buffer.data()))
+            buffer.close()
+            return
+        super().insertFromMimeData(source)
+
+    @staticmethod
+    def _clipboard_image(source):
+        """剪贴板里的图片(截图工具直接给位图,没有文本)。
+
+        表格/网页复制常同时带位图和文本,那种情况优先按文本粘贴,
+        只有纯图片才当成截图。
+        """
+        if not source.hasImage() or source.hasText() or source.hasUrls():
+            return None
+        data = source.imageData()
+        if hasattr(data, "toImage"):
+            data = data.toImage()
+        if isinstance(data, QImage) and not data.isNull():
+            return data
+        return None
+
+
 class TaskItem(QWidget):
     """一行任务。
 
@@ -777,7 +893,11 @@ class TaskItem(QWidget):
     - 顶层任务行尾有星标,点它切换重要标记 → star_toggled(task_id, starred)
     - 右键 → 编辑/折叠/删除 菜单;编辑提交且变化 → text_changed(task_id, text)
     - 链接行右键设置关键词 → 就地输入,提交且变化 → keyword_changed(task_id, keyword)
-    - 右键隐藏/显示内容 → private_changed(task_id, hidden)
+    - 链接行右键「隐私链接 / 隐私全部」→ link_private_changed / private_changed
+    - 其它行右键隐藏/显示内容 → private_changed(task_id, hidden)
+    - 编辑时粘贴截图 → image_pasted(task_id, png_bytes);有截图的行尾出现图片入口
+    - 点图片入口 → image_open(task_id);右键图标移除单张,行右键移除全部 → image_remove(task_id, rel)
+    - 编辑态在编辑框右侧常显图片角标,粘贴后立即出现,不用退出编辑
     - 编辑后文本被清空 → delete_requested(task_id)
     """
 
@@ -789,6 +909,10 @@ class TaskItem(QWidget):
     star_toggled = Signal(str, bool)
     keyword_changed = Signal(str, str)
     private_changed = Signal(str, bool)
+    link_private_changed = Signal(str, bool)
+    image_pasted = Signal(str, bytes)
+    image_open = Signal(str)
+    image_remove = Signal(str, str)
     drag_started = Signal(str, QPoint)
     drag_moved = Signal(str, QPoint)
     drag_finished = Signal(str)
@@ -803,7 +927,8 @@ class TaskItem(QWidget):
         self._completed = bool(task.completed)
         self._attention = bool(task.attention) and not self._completed
         self._text_hidden = False  # 隐私模式:展示层用掩码替换任务文本
-        self._open_path = None     # 整条文本是本机存在的路径时,为可打开的行
+        self._open_path = None     # 整条文本是链接(本机路径/网址)时,为可打开的行
+        self._open_is_url = False  # 目标是网址:用浏览器打开,没有所在文件夹
         self._open_is_dir = False  # 目标是否文件夹:决定主图标画文件夹还是锁链
         self._link_row = False     # 原文是否链接行(不受隐私遮蔽影响,星标按它判断)
         self._hovered = False
@@ -812,6 +937,10 @@ class TaskItem(QWidget):
         self._collapsed = False
         self._fit_pending = False
         self._reset_edit_scroll_pending = False
+        self._edit_height_lock = None  # 编辑期间锁定的行高,避免窗体跳动
+        self._edit_margin_top = 0      # 编辑器顶部留白,对齐展示文字的垂直位置
+        self._edit_margin_right = 0    # 编辑态图片角标占用的右侧宽度
+        self._edit_margin_right_applied = -1
         self._press_global_pos = None
         self._dragging = False
         self._link_hover_count = 0  # 悬停在链接文字/关键词上的计数,>0 时监听 Ctrl
@@ -823,6 +952,7 @@ class TaskItem(QWidget):
         self._accent_color = QColor("#5ea0ff")
         self._font_family = "Segoe UI Variable"
         self._font_size = 13
+        self._theme = None              # set_theme 注入,右键菜单按它取色
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self._long_press_timer = QTimer(self)
@@ -887,6 +1017,16 @@ class TaskItem(QWidget):
         self.folder_btn.setToolTip(t("task.reveal_folder"))
         self.folder_btn.clicked.connect(self._on_reveal_folder)
 
+        # 截图入口:有截图且内容未被遮住时显示,点击弹出图片列表
+        self.image_btn = OpenButton(kind="image")
+        self.image_btn.setToolTip(t("task.image_view"))
+        self.image_btn.clicked.connect(
+            lambda: self.image_open.emit(self.task.id))
+        self.image_btn.installEventFilter(self)
+        self.image_count = QLabel()
+        self.image_count.setObjectName("taskImageCount")
+        self.image_count.setVisible(False)
+
         # 展示页:文字 + 星标 + 打开符号 + 行尾余量。文字行内有图标时,
         # 文字按内容宽度靠左排(放不下时照常换行),余量由拉伸项吃掉,
         # 图标才能贴着文字末尾而不是飘到行尾。
@@ -899,6 +1039,8 @@ class TaskItem(QWidget):
         text_row.addWidget(self.label, 1)
         text_row.addWidget(self.open_btn)
         text_row.addWidget(self.folder_btn)
+        text_row.addWidget(self.image_btn)
+        text_row.addWidget(self.image_count)
         self._row_spacer = QSpacerItem(
             0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
         text_row.addItem(self._row_spacer)
@@ -907,6 +1049,22 @@ class TaskItem(QWidget):
         self.stack.addWidget(text_page)
         self.stack.setCurrentIndex(self._LABEL_PAGE)
         lay.addWidget(self.stack, 1)
+
+        # 编辑态图片角标:浮在编辑框右侧,粘贴后立即出现,不用退出编辑。
+        # 用独立的浮层而不是塞进布局,避免改变行高或文字排版。
+        self.edit_image_btn = OpenButton(kind="image")
+        self.edit_image_btn.clicked.connect(
+            lambda: self.image_open.emit(self.task.id))
+        self.edit_image_count = QLabel()
+        self.edit_image_count.setObjectName("taskImageCount")
+        self.edit_image_box = QWidget(self.stack)
+        edit_image_lay = QHBoxLayout(self.edit_image_box)
+        edit_image_lay.setContentsMargins(0, 0, 0, 0)
+        edit_image_lay.setSpacing(2)
+        edit_image_lay.addWidget(self.edit_image_btn)
+        edit_image_lay.addWidget(self.edit_image_count)
+        self.edit_image_box.setFocusPolicy(Qt.NoFocus)
+        self.edit_image_box.hide()
 
         # 折叠箭头:只有父项才显示,行尾三格的第一格;顶层行常驻占位保持对齐
         self.chev = ChevronButton()
@@ -948,6 +1106,31 @@ class TaskItem(QWidget):
         """全局隐私或单条隐私任一开启时,这一行都按隐藏态展示。"""
         return self._text_hidden or bool(self.task.private)
 
+    @property
+    def _link_visual(self):
+        """链接观感:可打开,或被单条隐私遮住内容的链接行。
+
+        隐私全部时要保持和隐私链接相同的强调色+下划线;全局隐私不在此列,
+        仍按普通隐藏态统一展示。
+        """
+        return bool(self._open_path) or (
+            self._link_row and bool(self.task.private))
+
+    @property
+    def _privacy_on(self):
+        """任一隐私生效:内容隐私(全局/单条)或链接隐私。"""
+        return self._content_hidden or (
+            self._link_row and bool(self.task.link_private))
+
+    @property
+    def _keyword_editable(self):
+        """关键词可见时才可改:隐私链接下需已有词,内容隐私下标签隐藏不可改。"""
+        if not self._open_path:
+            return False
+        if not self.task.link_private:
+            return True
+        return bool((self.task.link_keyword or "").strip())
+
     def _display_text(self):
         """展示层文本:隐藏态用固定掩码,否则原文+断行零宽空格。"""
         if self._content_hidden:
@@ -956,6 +1139,8 @@ class TaskItem(QWidget):
 
     def set_text_hidden(self, hidden):
         self._text_hidden = hidden
+        if hidden and self.stack.currentIndex() == self._EDIT_PAGE:
+            self._on_editing_finished()  # 隐私开启后不可继续编辑,先提交
         self.label.setText(self._display_text())
         self._sync_open()
 
@@ -1066,18 +1251,22 @@ class TaskItem(QWidget):
         self.star_toggled.emit(self.task.id, self.task.starred)
 
     def _sync_open(self):
-        """任务整条文本是一条存在的本机路径时,行尾给出打开符号。
+        """任务整条文本是本机路径或 http(s) 网址时,行尾给出打开符号。
 
-        隐私模式只展示掩码,不暴露路径,也不给入口;锁定态只读编辑,
+        隐私模式只展示掩码,不暴露目标,也不给入口;锁定态只读编辑,
         但打开不改变任务,仍可点击。
         """
-        target = local_path_target(self.task.text)
+        resolved = open_target(self.task.text)
+        target = resolved[0] if resolved else None
         # 隐私只挡住打开入口(文字/符号/关键词);圆点的小旗子表示"这行能
         # 打开",不随隐私开关变化
         self._link_row = bool(target)
         self._open_path = None if self._content_hidden else target
+        self._open_is_url = bool(resolved and resolved[1])
         self._open_is_dir = (
-            bool(self._open_path) and Path(self._open_path).is_dir()
+            bool(self._open_path)
+            and not self._open_is_url
+            and Path(self._open_path).is_dir()
         )
         openable = bool(target)
         self.open_btn.set_kind("folder" if self._open_is_dir else "link")
@@ -1085,7 +1274,9 @@ class TaskItem(QWidget):
             t("task.open_folder") if self._open_is_dir else t("task.open"))
         self.open_btn.set_available(bool(self._open_path))
         self.folder_btn.set_available(
-            bool(self._open_path) and not self._open_is_dir)
+            bool(self._open_path)
+            and not self._open_is_url
+            and not self._open_is_dir)
         self.dot.set_openable(openable)
         self._sync_star()   # 链接行不叠加星标,可用性跟着可打开状态走
         self._apply_link_label()
@@ -1103,22 +1294,117 @@ class TaskItem(QWidget):
         self._text_row.invalidate()
         self._apply_text_style()
         self._apply_label_weight()
+        self._sync_image()
+        self._schedule_fit_height()
+
+    def _image_count(self):
+        return len(getattr(self.task, "images", []))
+
+    @staticmethod
+    def _image_tooltip(count):
+        if count > 1:
+            return t("task.image_view_many", n=count)
+        return t("task.image_view")
+
+    @staticmethod
+    def _set_count_label(label, count, visible):
+        if visible and count > 1:
+            label.setText(str(count))
+            label.setVisible(True)
+        else:
+            label.setText("")
+            label.setVisible(False)
+
+    def _sync_image(self):
+        """截图入口:有图且内容没被遮住时出现;锁定态只读,查看不改变任务。"""
+        count = self._image_count()
+        available = count > 0 and not self._content_hidden
+        tooltip = self._image_tooltip(count)
+        self.image_btn.set_available(available)
+        self.image_btn.setToolTip(tooltip)
+        self._set_count_label(self.image_count, count, available)
+        self.edit_image_btn.setToolTip(tooltip)
+        self._sync_edit_image()
+
+    def _sync_edit_image(self):
+        """编辑页图片角标:粘贴后立即显示,退出编辑即隐藏。"""
+        count = self._image_count()
+        visible = (
+            self.stack.currentIndex() == self._EDIT_PAGE
+            and count > 0 and not self._content_hidden
+        )
+        self._set_count_label(self.edit_image_count, count, visible)
+        self.edit_image_btn.set_available(visible)
+        self.edit_image_box.setVisible(visible)
+        if visible:
+            self.edit_image_box.adjustSize()
+            # 展示页此刻是隐藏的,先按最新可用宽度重排一次,角标才拿得到
+            # 展示态图标的真实位置;重排会动行高,随后按编辑锁恢复。
+            self._fit_label_height()
+            if self._edit_height_lock is not None:
+                self._fit_edit_height()
+            self._position_edit_image()
+        right = self.edit_image_box.sizeHint().width() + 6 if visible else 0
+        if right != self._edit_margin_right:
+            self._edit_margin_right = right
+            if self.stack.currentIndex() == self._EDIT_PAGE:
+                self._fit_edit_height()
+
+    def _position_edit_image(self):
+        """角标对齐展示态图片图标:编辑前后图标不跳位。"""
+        box = self.edit_image_box
+        icon = self.image_btn
+        if self._image_count() and not self._content_hidden:
+            pos = icon.mapTo(self.stack, QPoint(0, 0))
+            x = pos.x()
+            y = pos.y() + (icon.height() - box.height()) // 2
+        else:
+            # 展示行还没排布时兜底:贴右侧居中
+            x = self.stack.width() - box.width() - 2
+            y = (self.stack.height() - box.height()) // 2
+        max_x = max(0, self.stack.width() - box.width())
+        max_y = max(0, self.stack.height() - box.height())
+        box.move(min(max(x, 0), max_x), min(max(y, 0), max_y))
+        box.raise_()
+
+    def refresh_image(self):
+        """截图保存/移除后刷新行内入口与编辑态角标,并重算文字宽度。"""
+        self._sync_image()
         self._schedule_fit_height()
 
     def _toggle_private(self):
         """切换单条隐私:只影响本行展示,与全局隐私互不覆盖。"""
         self.task.private = not bool(self.task.private)
+        link_cleared = self.task.private and bool(self.task.link_private)
+        if link_cleared:
+            self.task.link_private = False
         self._sync_open()
         self.private_changed.emit(self.task.id, self.task.private)
+        if link_cleared:
+            self.link_private_changed.emit(self.task.id, False)
+
+    def _toggle_link_private(self):
+        """切换链接隐私:只收起打开入口;与内容隐私互斥。"""
+        self.task.link_private = not bool(self.task.link_private)
+        was_private = bool(self.task.private)
+        if self.task.link_private:
+            self.task.private = False
+        self._sync_open()
+        self.link_private_changed.emit(self.task.id, self.task.link_private)
+        if was_private:
+            self.private_changed.emit(self.task.id, False)
 
     def _on_open_clicked(self):
         if not self._open_path:
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(self._open_path))
+        if self._open_is_url:
+            QDesktopServices.openUrl(QUrl(self._open_path))
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._open_path))
 
     def _on_reveal_folder(self):
         """打开文件所在目录,并在资源管理器里选中该文件;仅文件行出现这个入口。"""
-        if not self._open_path:
+        if not self._open_path or self._open_is_url:
             return
         if sys.platform == "win32":
             try:
@@ -1131,13 +1417,44 @@ class TaskItem(QWidget):
         parent = Path(self._open_path).parent
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
 
+    def _show_image_menu(self, global_pos):
+        """右键图片入口:按张移除;多图时再给一个移除全部。"""
+        count = self._image_count()
+        if not count:
+            return
+        menu = QMenu(self)
+        style_menu(menu, self._theme)
+        choices = []
+        for index, rel in enumerate(list(self.task.images)):
+            label = (
+                t("task.remove_image") if count == 1
+                else t("task.remove_image_n", n=index + 1)
+            )
+            choices.append((menu.addAction(label), rel))
+        clear = None
+        if count > 1:
+            menu.addSeparator()
+            clear = menu.addAction(t("task.remove_image_all"))
+        chosen = menu.exec(global_pos)
+        for action, rel in choices:
+            if chosen is action:
+                self.image_remove.emit(self.task.id, rel)
+                return
+        if clear is not None and chosen is clear:
+            self.image_remove.emit(self.task.id, "")
+
     def _apply_link_label(self):
         """链接行单行展示,超宽时由 _fit_label_height 做中部省略;
         链接行不弹悬停提示,其它行照旧任意字符换行。"""
         self.label.setToolTip("")
         if self._open_path:
             self.label.setWordWrap(False)
-            self.label.setText(self.task.text)   # 稍后按可用宽度省略
+            # 先在设置完整路径前切到 Ignored:否则单行标签的 sizeHint 会
+            # 把这一行连同整页内容瞬间撑宽,解除隐私时其他行跟着重排
+            self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            # 链接隐私只遮住输入的链接内容,关键词与入口照常
+            self.label.setText(
+                TEXT_MASK if self.task.link_private else self.task.text)
         else:
             self.label.setWordWrap(True)
             self.label.setText(self._display_text())
@@ -1189,7 +1506,7 @@ class TaskItem(QWidget):
 
     def start_keyword_edit(self):
         """链接行右键设置关键词:在关键词标签的位置就地输入。"""
-        if self._locked or not self._open_path:
+        if self._locked or not self._keyword_editable:
             return
         if self.stack.currentIndex() == self._EDIT_PAGE:
             return
@@ -1249,7 +1566,7 @@ class TaskItem(QWidget):
             self.label.setStyleSheet(
                 f"color: rgba({base.red()},{base.green()},{base.blue()},120);"
             )
-        elif self._open_path:
+        elif self._link_visual:
             accent = QColor(self._accent_color)
             self.label.setStyleSheet(
                 f"color: rgba({accent.red()},{accent.green()},{accent.blue()},235);"
@@ -1269,7 +1586,7 @@ class TaskItem(QWidget):
         font.setPixelSize(self._font_size)
         if self._has_children:
             font.setWeight(QFont.DemiBold)
-        font.setUnderline(bool(self._open_path))
+        font.setUnderline(self._link_visual)
         self.label.setFont(font)
         keyword_font = QFont(font)
         keyword_font.setUnderline(False)   # 关键词标签不加链接下划线
@@ -1327,20 +1644,29 @@ class TaskItem(QWidget):
         self.update()
         super().enterEvent(event)
 
-    def leaveEvent(self, event):
-        # 只按 Qt 的 Enter/Leave 判悬停:光标移到圆点/箭头/加号这些子控件上时,
-        # Qt 不会给整行发 Leave,所以这里可以放心无条件清掉。
-        # (曾经在这里用 QCursor.pos() 做二次判断——鼠标贴着行边界缓慢移动时,
-        #  取到的位置往往还在旧行里,Leave 被吞掉,结果一路划过去每行都亮着。)
+    def _clear_hover(self):
+        """清掉悬停态并整行重绘。
+
+        退出编辑后也要调用:编辑期间整行被禁用悬停重绘,回车切回展示页
+        时只有文字区域重绘,悬停底色会被裁成文字后面一块方矩形。
+        """
         self._hovered = False
         self.dot.set_row_hovered(False)
         self._sync_plus()
         self._sync_star()
         self.update()
+
+    def leaveEvent(self, event):
+        # 只按 Qt 的 Enter/Leave 判悬停:光标移到圆点/箭头/加号这些子控件上时,
+        # Qt 不会给整行发 Leave,所以这里可以放心无条件清掉。
+        # (曾经在这里用 QCursor.pos() 做二次判断——鼠标贴着行边界缓慢移动时,
+        #  取到的位置往往还在旧行里,Leave 被吞掉,结果一路划过去每行都亮着。)
+        self._clear_hover()
         super().leaveEvent(event)
 
     # ---- 主题 ----
     def set_theme(self, theme: Theme):
+        self._theme = theme
         self._sep_color = theme.sep_color
         self._hover_color = theme.highlight_color
         self._guide_color = QColor(
@@ -1362,6 +1688,8 @@ class TaskItem(QWidget):
         self.star.set_theme(theme)
         self.open_btn.set_theme(theme)
         self.folder_btn.set_theme(theme)
+        self.image_btn.set_theme(theme)
+        self.edit_image_btn.set_theme(theme)
         self._apply_text_style()   # 完成行的淡色按新主题文字色重算
         self._apply_label_weight()
         self._schedule_fit_height()
@@ -1376,25 +1704,37 @@ class TaskItem(QWidget):
         """
         if self.edit is not None:
             return self.edit
-        edit = QPlainTextEdit(self.task.text)
+        edit = TaskEdit(self.task.text)
         edit.setObjectName("taskEdit")
         edit.setPlaceholderText(t("task.edit_placeholder"))
         edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        edit.setFrameShape(QFrame.NoFrame)  # 无边框,编辑时就地像普通文字
+        edit.document().setDocumentMargin(0)  # 垂直留白只由 QSS padding 控制
         edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         edit.setMinimumWidth(0)
         edit.setFixedHeight(edit.fontMetrics().lineSpacing() + 14)
         edit.installEventFilter(self)
         edit.textChanged.connect(self._fit_edit_height)
+        edit.image_pasted.connect(self._on_image_pasted)
         self.stack.addWidget(edit)
         self.edit = edit
         self._apply_label_weight()  # 父项编辑时保持同样的加粗观感
         return edit
 
+    def _on_image_pasted(self, data):
+        """截图交给主窗口落盘;编辑框里不插入任何占位文本。"""
+        self.image_pasted.emit(self.task.id, bytes(data))
+
     def start_edit(self):
-        """进入编辑态(右键菜单/新建任务/测试均调用)。"""
+        """进入编辑态(右键菜单/新建任务/测试均调用)。
+
+        隐私态只读;但刚建的空任务没有内容可隐藏,仍允许录入。
+        """
         if self._locked:
+            return
+        if self._privacy_on and (self.task.text or "").strip():
             return
         if self._dragging:
             self._finish_drag_gesture()
@@ -1402,11 +1742,20 @@ class TaskItem(QWidget):
             self._cancel_drag_gesture()
         self._ensure_edit()
         self._reset_edit_scroll_pending = True
+        # 先按展示规则排一次:新建行还没布局时 label 带着默认 480 高度
+        if self.stack.currentIndex() != self._EDIT_PAGE:
+            self._fit_label_height()
+        # 编辑时就地占住展示行的高度,进入/退出编辑窗体都不移动
+        self._edit_height_lock = self._display_label_height()
+        # 链接行编辑也保持单行,长路径靠光标横向滚动,不再折行撑高
+        self.edit.setLineWrapMode(
+            QPlainTextEdit.NoWrap if self._link_row else QPlainTextEdit.WidgetWidth)
         self.stack.setCurrentIndex(self._EDIT_PAGE)
         self.edit.setPlainText(self.task.text)
         self.edit.setFocus()
         self.edit.moveCursor(QTextCursor.End)
         self._fit_edit_height()
+        self._sync_edit_image()
         self._schedule_fit_height()
 
     def focus_edit(self):
@@ -1431,13 +1780,25 @@ class TaskItem(QWidget):
 
     def _exit_edit(self):
         self._reset_edit_scroll_pending = False
+        self._edit_height_lock = None
         self.stack.setCurrentIndex(self._LABEL_PAGE)
+        self.edit_image_box.hide()
+        self._edit_margin_right = 0
         self.stack.setMinimumHeight(0)
         self.stack.setMaximumHeight(16777215)
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)
         self._fit_label_height()
+        # 编辑期间悬停底色不画;切回展示页若只重绘文字区,会残留一块方矩形。
+        # 直接清掉悬停态,光标再划入时重新亮起。
+        self._clear_hover()
         self._schedule_fit_height()
+
+    def _available_text_width(self):
+        """文字行可用的横向宽度:扣掉行首把手、行尾槽位与行内图标。"""
+        m = self._layout.contentsMargins()
+        return max(
+            self.width() - m.left() - m.right() - self._side_space(), 40)
 
     def _side_space(self):
         """行首把手/圆点、行尾加号/箭头与文字行内图标的横向占用。
@@ -1467,10 +1828,19 @@ class TaskItem(QWidget):
             elif (self.task.link_keyword or "").strip():
                 space += self.keyword.sizeHint().width() + OPEN_GAP
             space += self.open_btn.width() + 2 * OPEN_GAP
-            if not self._open_is_dir:
+            if not self._open_is_dir and not self._open_is_url:
                 # 文件行多一个"打开所在文件夹"按钮,夹在主图标和行尾余量之间
                 space += self.folder_btn.width() + OPEN_GAP
+        if self._image_count() and not self._content_hidden:
+            # 图片入口是单枚图标 + 数量角标,角标只在多图时占位
+            space += self.image_btn.width() + OPEN_GAP
+            if len(self.task.images) > 1:
+                space += self.image_count.sizeHint().width() + OPEN_GAP
         return space
+
+    def sync_display_layout(self):
+        """按当前实际宽度立即重算展示行高(首帧前同步收拢布局用)。"""
+        self._fit_label_height()
 
     def _fit_label_height(self):
         """展示态按当前宽度换行，避免缩窄窗口时裁掉任务文本。
@@ -1481,21 +1851,26 @@ class TaskItem(QWidget):
         # 字体可能刚被主题改写,先按当前字体重新省略关键词再算可用宽度
         self._sync_keyword_chip()
         m = self._layout.contentsMargins()
-        w = self.width() - m.left() - m.right() - self._side_space()
-        text_width = max(w, 40)
+        text_width = self._available_text_width()
         if self._open_path:
-            # 链接行是单行:超出可用宽度时保留盘符开头和文件名结尾,
-            # 中间用省略号,而不是把路径劈成两截换行。
+            # 链接行是单行:超出可用宽度时保留开头和结尾,
+            # 中间用省略号,而不是把链接劈成两截换行。
             fm = self.label.fontMetrics()
-            shown = fm.elidedText(
-                self.task.text, Qt.ElideMiddle, max(text_width, 40),
-            )
+            if self.task.link_private:
+                shown = TEXT_MASK   # 三个点按自身宽度占位,图标紧跟其后
+            else:
+                shown = fm.elidedText(
+                    self.task.text, Qt.ElideMiddle, max(text_width, 40),
+                )
             if self.label.text() != shown:
                 self.label.setText(shown)
             natural = fm.horizontalAdvance(shown) + 4
             self.label.setMinimumWidth(0)
             self.label.setMaximumWidth(max(40, min(natural, text_width)))
-            self.label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            # Ignored:单行路径的 sizeHint 是整条文本宽度,若参与布局,恢复
+            # 显示时会把滚动内容瞬间撑宽,同页其他行跟着重新省略。宽度只由
+            # 上面的 max 上限决定。
+            self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         elif self._level == 0:
             natural = (
                 self.label.fontMetrics().horizontalAdvance(self.task.text) + 4
@@ -1526,11 +1901,44 @@ class TaskItem(QWidget):
         self._text_row.activate()
         self.updateGeometry()
 
+    def _display_label_height(self):
+        """进入编辑前展示态的文字高度,编辑期间按它锁定行高。"""
+        if self.label.height() > 0:
+            return self.label.height()
+        line_h = self.label.fontMetrics().lineSpacing()
+        if self._link_row:
+            return line_h + 4
+        width = self._available_text_width()
+        return max(self.label.heightForWidth(width), line_h + 4)
+
     def _fit_edit_height(self):
-        """编辑框按当前宽度自动换行，并完整容纳全部文本。"""
-        line_h = self.edit.fontMetrics().lineSpacing()
+        """编辑框按当前宽度换行;编辑期间高度锁定为展示行高,不改变窗体。"""
         m = self._layout.contentsMargins()
-        w = self.width() - m.left() - m.right() - self._side_space()
+        if self._edit_height_lock is not None:
+            # 编辑期间行高钉在展示行高,文字换行高度不用重算:每次按键都
+            # 全文测一遍再丢掉结果纯属浪费。这里只维护单行垂直留白和
+            # 图片角标让位,高度约束已就位时连 setMin/Max 都跳过。
+            new_h = self._edit_height_lock
+            fm = self.edit.fontMetrics()
+            if new_h <= fm.lineSpacing() + 6:
+                # 展示态 QLabel 把单行文字垂直居中,编辑器默认贴顶,
+                # 用顶部留白把文字放到同一高度,进入编辑时不跳
+                top = max(0, (new_h - fm.height()) // 2)
+            else:
+                top = 0
+            if (
+                top != self._edit_margin_top
+                or self._edit_margin_right != self._edit_margin_right_applied
+            ):
+                self._edit_margin_top = top
+                self._edit_margin_right_applied = self._edit_margin_right
+                # 右侧留给编辑态图片角标,避免文字滚到角标底下
+                self.edit.setViewportMargins(
+                    0, top, self._edit_margin_right, 0)
+            self._apply_edit_heights(new_h, m)
+            return
+        line_h = self.edit.fontMetrics().lineSpacing()
+        w = self._available_text_width()
         viewport_w = self.edit.viewport().width()
         if viewport_w < 40:
             viewport_w = max(self.stack.width() - 16, w - 16, 40)
@@ -1539,12 +1947,25 @@ class TaskItem(QWidget):
         self.edit.setMinimumHeight(0)
         self.edit.setMaximumHeight(16777215)
         text_h = self._wrapped_text_height(text_width)
-        chrome_h = max(12, self.edit.height() - self.edit.viewport().height())
+        chrome_h = max(4, self.edit.height() - self.edit.viewport().height())
         new_h = max(
             text_h + int(document_margin * 2) + chrome_h,
             line_h + int(document_margin * 2) + chrome_h,
         ) + 1
+        self._apply_edit_heights(new_h, m)
+
+    def _apply_edit_heights(self, new_h, m):
+        """高度约束只在数值变化时重设,避免连续输入反复触发布局。"""
         row_h = max(new_h, self.dot.height()) + m.top() + m.bottom()
+        if (
+            self.edit.minimumHeight() == new_h
+            and self.edit.maximumHeight() == new_h
+            and self.stack.minimumHeight() == new_h
+            and self.stack.maximumHeight() == new_h
+            and self.minimumHeight() == row_h
+            and self.maximumHeight() == row_h
+        ):
+            return
         self.edit.setMinimumHeight(new_h)
         self.edit.setMaximumHeight(new_h)
         self.stack.setMinimumHeight(new_h)
@@ -1590,7 +2011,15 @@ class TaskItem(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if event.size().width() != event.oldSize().width():
+        width_changed = event.size().width() != event.oldSize().width()
+        if self.edit_image_box.isVisible():
+            if width_changed:
+                # 宽度变了,展示行要重排后才能拿到角标的对齐位置
+                self._fit_label_height()
+                if self._edit_height_lock is not None:
+                    self._fit_edit_height()
+            self._position_edit_image()
+        if width_changed:
             self._schedule_fit_height()
 
     def eventFilter(self, obj, event):
@@ -1605,10 +2034,6 @@ class TaskItem(QWidget):
                 # 链接行:按住 Ctrl 点文字直接打开,不再进入拖拽/长按流程
                 self._cancel_drag_gesture()
                 self._on_open_clicked()
-                return True
-            if et == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
-                self._cancel_drag_gesture()
-                self.start_edit()
                 return True
             if (
                 et == QEvent.MouseButtonPress
@@ -1688,6 +2113,13 @@ class TaskItem(QWidget):
                 if event.key() == Qt.Key_Escape:
                     self._exit_edit()
                     return True
+        if obj is getattr(self, "image_btn", None):
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.RightButton:
+                self._show_image_menu(event.globalPosition().toPoint())
+                return True
+            if event.type() == QEvent.ContextMenu:
+                self._show_image_menu(event.globalPos())
+                return True
         if (
             self._link_hover_count > 0
             and event.type() in (QEvent.KeyPress, QEvent.KeyRelease)
@@ -1784,14 +2216,34 @@ class TaskItem(QWidget):
             event.ignore()
             return
         menu = QMenu(self)
-        menu.setStyleSheet(_MENU_QSS)
-        act_edit = menu.addAction(t("task.edit"))
-        act_private = menu.addAction(
-            t("task.show_content") if self.task.private else t("task.hide_content")
-        )
+        style_menu(menu, self._theme)
+        # 隐私态只读,不可改内容;空任务仍可录入。不可改时整项不出现
+        act_edit = None
+        if not (self._privacy_on and (self.task.text or "").strip()):
+            act_edit = menu.addAction(t("task.edit"))
+        act_private = None
+        act_private_link = None
+        if self._link_row:
+            act_private_link = menu.addAction(t("task.privacy_link"))
+            act_private_link.setCheckable(True)
+            act_private_link.setChecked(bool(self.task.link_private))
+            act_private = menu.addAction(t("task.privacy_all"))
+            act_private.setCheckable(True)
+            act_private.setChecked(bool(self.task.private))
+        else:
+            act_private = menu.addAction(
+                t("task.show_content") if self.task.private
+                else t("task.hide_content")
+            )
         act_keyword = None
-        if self._open_path:
+        if self._keyword_editable:
             act_keyword = menu.addAction(t("task.keyword_menu"))
+        act_image = None
+        count = self._image_count()
+        if count:
+            act_image = menu.addAction(
+                t("task.remove_image_all") if count > 1
+                else t("task.remove_image"))
         act_collapse = None
         if self._has_children:
             act_collapse = menu.addAction(
@@ -1800,12 +2252,16 @@ class TaskItem(QWidget):
         menu.addSeparator()
         act_del = menu.addAction(t("task.delete"))
         chosen = menu.exec(event.globalPos())
-        if chosen is act_edit:
+        if act_edit is not None and chosen is act_edit:
             self.start_edit()
+        elif act_private_link is not None and chosen is act_private_link:
+            self._toggle_link_private()
         elif chosen is act_private:
             self._toggle_private()
         elif act_keyword is not None and chosen is act_keyword:
             self.start_keyword_edit()
+        elif act_image is not None and chosen is act_image:
+            self.image_remove.emit(self.task.id, "")
         elif act_collapse is not None and chosen is act_collapse:
             self.collapse_toggled.emit(self.task.id)
         elif chosen is act_del:

@@ -1,11 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：MyToDo（onedir 模式）。
+"""PyInstaller 打包配置：Just Do It（onedir 模式）。
 
 必须用 onedir：onefile 模式 sys.executable 指向临时解压目录，
 用户数据（.sticky_tasks）每次启动都会丢。
 
 打包命令：python -m PyInstaller mytodo.spec
-产物：dist/MyToDo/MyToDo.exe
+产物：dist/Just Do It/Just Do It.exe
 """
 
 # assets/icon.ico 放到产物根目录的 assets/ 下,
@@ -38,7 +38,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="MyToDo",
+    name="Just Do It",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -54,5 +54,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="MyToDo",
+    name="Just Do It",
 )

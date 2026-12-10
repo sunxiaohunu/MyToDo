@@ -19,16 +19,16 @@ VSVersionInfo(
                 StringTable(
                     "080404b0",
                     [
-                        StringStruct("CompanyName", "MyToDo"),
-                        StringStruct("FileDescription", "MyToDo 桌面任务便签"),
+                        StringStruct("CompanyName", "Just Do It"),
+                        StringStruct("FileDescription", "Just Do It 桌面任务便签"),
                         StringStruct("FileVersion", "0.1.0.0"),
-                        StringStruct("InternalName", "MyToDo"),
+                        StringStruct("InternalName", "Just Do It"),
                         StringStruct(
                             "LegalCopyright",
-                            "Copyright (C) 2026 MyToDo",
+                            "Copyright (C) 2026 JinmyYang, sunxiaohunu",
                         ),
-                        StringStruct("OriginalFilename", "MyToDo.exe"),
-                        StringStruct("ProductName", "MyToDo"),
+                        StringStruct("OriginalFilename", "Just Do It.exe"),
+                        StringStruct("ProductName", "Just Do It"),
                         StringStruct("ProductVersion", "0.1.0.0"),
                     ],
                 )

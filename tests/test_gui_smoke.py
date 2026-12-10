@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt, QEvent, QPointF, QPoint
-from PySide6.QtGui import QMouseEvent, QFont, QEnterEvent
+from PySide6.QtCore import Qt, QEvent, QPointF, QPoint, QObject, QMimeData
+from PySide6.QtGui import QMouseEvent, QFont, QEnterEvent, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -244,6 +244,28 @@ def test_click_lock_icon_toggles_lock_and_unlock(app):
         assert w._inline_add_btn.isVisible()
 
 
+def test_only_plus_glyph_area_creates_task(app):
+    """只有点中 + 号本身才新建;按钮右侧的空白不触发。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        btn = w._inline_add_btn
+        before = len(store.active_tasks())
+
+        # 加号按钮右侧的列表空白:没有可点的按钮区域
+        right_blank = btn.mapTo(w.list_widget, QPoint(80, btn.height() // 2))
+        QTest.mouseClick(w.list_widget, Qt.LeftButton, pos=right_blank)
+        app.processEvents()
+        assert len(store.active_tasks()) == before
+
+        QTest.mouseClick(btn, Qt.LeftButton, pos=btn.rect().center())
+        app.processEvents()
+        assert len(store.active_tasks()) == before + 1
+        w.close()
+
+
 def test_macos_style_header_structure(app):
     """标题栏保留标语与锁头图标、底部保留行内加号。"""
     with tempfile.TemporaryDirectory() as d:
@@ -254,6 +276,7 @@ def test_macos_style_header_structure(app):
         assert w.header.height() == 40
         assert w.header.lock_btn.width() == 28
         assert w._inline_add_btn.height() == 36
+        assert w._inline_add_btn.width() == 36  # 悬停/点击只覆盖符号本身
         assert "font-size: 20px" in w.container.styleSheet()
 
 
@@ -276,8 +299,8 @@ def test_task_rows_stay_compact_when_window_grows(app):
         assert heights_after == heights_before
 
 
-def test_edit_height_follows_task_text(app):
-    """编辑框只占文本所需高度，多行内容再相应增长。"""
+def test_edit_height_stays_locked_while_editing(app):
+    """编辑期间行高锁定为展示行高,输入更多行也不拉高窗体。"""
     with tempfile.TemporaryDirectory() as d:
         store = TaskStore(Path(d) / "tasks.json")
         task = store.add("短任务")
@@ -286,19 +309,24 @@ def test_edit_height_follows_task_text(app):
         app.processEvents()
 
         item = w._active_items[task.id]
+        display_height = item.height()
         item.start_edit()
         app.processEvents()
-        single_line_height = item.edit.height()
+        edit_height = item.edit.height()
         assert not item.edit.textCursor().hasSelection()
         assert item.edit.minimumHeight() == item.edit.maximumHeight()
-        assert single_line_height >= item.edit.fontMetrics().lineSpacing() + 14
+        assert edit_height >= item.edit.fontMetrics().lineSpacing() + 2
+        assert item.height() == display_height      # 进入编辑窗体不动
+        # 单行编辑文字与展示态同一垂直位置,进入编辑不跳变
+        label_top = (item.label.height() - item.label.fontMetrics().height()) // 2
+        edit_top = item.edit.viewport().y() + item.edit.cursorRect().top()
+        assert edit_top == label_top
 
         item.edit.setPlainText("第一行\n第二行\n第三行")
         app.processEvents()
-        assert item.edit.height() > single_line_height
-        assert item.edit.height() == item.stack.height()
-        assert item.edit.verticalScrollBar().maximum() == 0
-        assert item.edit.verticalScrollBar().value() == 0
+        assert item.edit.height() == edit_height    # 输入多行仍不动
+        assert item.height() == display_height
+        assert item.edit.verticalScrollBar().maximum() > 0  # 多出的内容框内滚动
 
         item._on_editing_finished()
         app.processEvents()
@@ -308,10 +336,35 @@ def test_edit_height_follows_task_text(app):
         item.start_edit()
         app.processEvents()
         assert item.edit.toPlainText() == "第一行\n第二行\n第三行"
-        assert item.edit.height() > single_line_height
+        assert item.edit.height() > edit_height     # 三行展示行更高,编辑同高
         assert not item.edit.textCursor().hasSelection()
-        assert item.edit.verticalScrollBar().maximum() == 0
-        assert item.edit.verticalScrollBar().value() == 0
+        item._on_editing_finished()
+        w.close()
+
+
+def test_new_task_opens_as_one_line_editor(app):
+    """新增条目按单行高度进入编辑,不沿用控件布局前的默认高度。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("已有任务")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        existing_h = next(iter(w._active_items.values())).height()
+        win_h = w.height()
+
+        w.add_task()
+        app.processEvents()
+        app.processEvents()
+        item = w._active_items[store.active_tasks()[-1].id]
+        fm = item.edit.fontMetrics()
+
+        assert item.stack.currentIndex() == item._EDIT_PAGE
+        assert item._edit_height_lock == item.label.height()
+        assert item.height() <= existing_h + 8
+        assert item.edit.height() <= fm.lineSpacing() + 8
+        assert w.height() == win_h
+        w.close()
 
 
 def test_long_text_stays_visible_after_reopening_and_resizing(app):
@@ -343,6 +396,34 @@ def test_long_text_stays_visible_after_reopening_and_resizing(app):
         assert item.edit.height() >= first_height
         assert item.edit.verticalScrollBar().maximum() == 0
         assert item.edit.verticalScrollBar().value() == 0
+
+
+def test_typing_during_edit_skips_wrapped_height_measure(app, monkeypatch):
+    """编辑期间行高锁定,输入文字不应再全量测量换行高度。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        task = store.add("原任务")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        item = w._active_items[task.id]
+        item.start_edit()
+        app.processEvents()
+        lock_h = item.edit.minimumHeight()
+        calls = []
+        monkeypatch.setattr(
+            item, "_wrapped_text_height",
+            lambda width: calls.append(width) or 20)
+
+        QTest.keyClicks(item.edit, "abc")
+        app.processEvents()
+
+        assert calls == []
+        assert item.edit.toPlainText().endswith("abc")
+        assert item.edit.minimumHeight() == lock_h
+        assert item._edit_height_lock == lock_h
+        item._on_editing_finished()
+        w.close()
 
 
 def test_unbreakable_long_string_wraps_and_does_not_stretch_window(app):
@@ -410,11 +491,12 @@ def test_long_press_drag_reorders_tasks_and_persists(app):
 
         item = w._active_items[first.id]
         target = w._active_items[third.id]
-        press_global = item.label.mapToGlobal(item.label.rect().center())
+        press_pos = QPoint(4, item.label.height() // 2)  # 文字上,不是行末空白
+        press_global = item.label.mapToGlobal(press_pos)
         target_global = target.mapToGlobal(QPoint(target.width() // 2, target.height() + 8))
         press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPointF(item.label.rect().center()),
+            QPointF(press_pos),
             QPointF(press_global),
             Qt.LeftButton,
             Qt.LeftButton,
@@ -571,6 +653,56 @@ def test_settings_window_closes_with_main_window(app):
         assert not settings_win.isVisible()
 
 
+def test_settings_window_bottom_aligns_with_main_window(app):
+    """设置窗下沿与便签下沿平齐。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        w = MainWindow(store, settings_path=Path(d) / "settings.json")
+        w.move(120, 80)
+        w.show()
+        w.open_settings()
+        app.processEvents()
+        settings_win = w._settings_win
+        visible_bottom = w.container.mapToGlobal(
+            w.container.rect().bottomLeft()
+        ).y()
+        assert settings_win.frameGeometry().bottom() == visible_bottom
+        w.close()
+
+
+def test_first_frame_rows_use_final_wrapped_height(app):
+    """首帧就按含滚动条的最终宽度排好行高,不能显示后再逐层展开。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        for i in range(14):
+            store.add(
+                f"任务 {i:02d}：这是一段足够长的文本，"
+                "用来观察首次显示时行高是否发生变化"
+            )
+        w = MainWindow(store, settings_path=Path(d) / "settings.json")
+        items = list(w._active_items.values())
+        first_geo = {}
+
+        class _PaintSpy(QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() == QEvent.Paint and id(obj) not in first_geo:
+                    first_geo[id(obj)] = obj.geometry()
+                return False
+
+        spy = _PaintSpy()
+        for item in items:
+            item.installEventFilter(spy)
+        w.show()
+        app.processEvents()
+        app.processEvents()
+
+        assert first_geo
+        for item in items:
+            if id(item) in first_geo:
+                assert first_geo[id(item)] == item.geometry()
+        w.close()
+
+
 def test_dot_only_completes_when_released_inside(app):
     """在圆点按下后拖出再释放，不应误完成任务。"""
     with tempfile.TemporaryDirectory() as d:
@@ -614,7 +746,13 @@ def test_font_settings_apply_and_flush_on_immediate_close(app):
         assert loaded.font_size == 16
 
 
-def test_double_click_task_text_starts_edit_unless_locked(app):
+def test_edit_only_via_context_menu(app, monkeypatch):
+    """正文编辑只保留右键"编辑"入口;单击、双击、行末空白都不进入编辑。"""
+    from PySide6.QtGui import QContextMenuEvent
+
+    from sticky_tasks import task_item as ti
+    from sticky_tasks.i18n import t
+
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
@@ -623,23 +761,34 @@ def test_double_click_task_text_starts_edit_unless_locked(app):
         w.show()
         app.processEvents()
         item = w._active_items[task.id]
+        page = item.stack.widget(item._LABEL_PAGE)
+        text_pos = QPoint(2, item.label.height() // 2)
+        tail_pos = QPoint(page.width() - 8, page.height() // 2)
 
-        QTest.mouseClick(item.label, Qt.LeftButton)
+        QTest.mouseClick(item.label, Qt.LeftButton, pos=text_pos)
+        QTest.mouseClick(page, Qt.LeftButton, pos=tail_pos)
+        QTest.mouseDClick(item.label, Qt.LeftButton, pos=text_pos)
+        QTest.mouseDClick(page, Qt.LeftButton, pos=tail_pos)
         app.processEvents()
         assert item.stack.currentIndex() == item._LABEL_PAGE
 
-        QTest.mouseDClick(item.label, Qt.LeftButton)
+        class FakeMenu(ti.QMenu):
+            def exec(self, *args, **kwargs):
+                for action in self.actions():
+                    if action.text() == t("task.edit"):
+                        return action
+                return None
+
+        monkeypatch.setattr(ti, "QMenu", FakeMenu)
+        item.contextMenuEvent(QContextMenuEvent(
+            QContextMenuEvent.Mouse, QPoint(10, 10), QPoint(10, 10)))
         app.processEvents()
         assert item.stack.currentIndex() == item._EDIT_PAGE
-
         item._exit_edit()
-        w.set_locked(True)
-        QTest.mouseDClick(item.label, Qt.LeftButton)
-        app.processEvents()
-        assert item.stack.currentIndex() == item._LABEL_PAGE
+        w.close()
 
 
-def test_keyboard_shortcuts_create_and_toggle_lock(app):
+def test_keyboard_shortcuts_do_not_create_task_on_tab(app):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
@@ -648,19 +797,17 @@ def test_keyboard_shortcuts_create_and_toggle_lock(app):
         w.activateWindow()
         app.processEvents()
 
+        # Tab 新增已彻底移除
         QTest.keyClick(w, Qt.Key_Tab)
         app.processEvents()
-        assert len(store.active_tasks()) == 1
-        new_item = list(w._active_items.values())[-1]
-        new_item.edit.setPlainText("快捷键任务")
-        new_item._on_editing_finished()
+        assert len(store.active_tasks()) == 0
 
         QTest.keyClick(w, Qt.Key_L, Qt.ControlModifier)
         app.processEvents()
         assert w._locked
         QTest.keyClick(w, Qt.Key_Tab)
         app.processEvents()
-        assert len(store.active_tasks()) == 1
+        assert len(store.active_tasks()) == 0
 
 
 def test_deleted_task_can_be_restored_from_history_window(app):
@@ -695,6 +842,24 @@ def test_deleted_task_can_be_restored_from_history_window(app):
         assert visible_ids == [task.id, second.id]
 
 
+def test_history_window_lists_only_deleted_tasks(app):
+    """主列表里仍在展示的完成项不进历史,历史只列已删除任务。"""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        store = TaskStore(root / "tasks.json")
+        completed = store.add("完成项")
+        deleted = store.add("删除项")
+        store.complete(completed.id)
+        store.delete(deleted.id)
+        w = MainWindow(store, settings_path=root / "settings.json")
+        w.open_history()
+        history = w._history_win
+
+        assert history.tree.topLevelItemCount() == 1
+        assert history.tree.topLevelItem(0).data(0, Qt.UserRole) == deleted.id
+        assert completed.id in w._active_items
+
+
 def test_history_window_batch_permanently_deletes_selected(app):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -713,6 +878,9 @@ def test_history_window_batch_permanently_deletes_selected(app):
 
         assert store.history_tasks() == []
         assert history.tree.topLevelItemCount() == 0
+        # 已完成项不算历史,不会被这次批量永久删除带走
+        assert store.get(completed.id).deleted is False
+        assert store.get(deleted.id) is None
 
 
 def test_loaded_rows_do_not_animate_but_new_rows_do(app):
@@ -852,6 +1020,8 @@ def test_eye_masks_text_across_views(app):
         store.add("保留的任务")
         done = store.add("机密任务")
         store.complete(done.id)
+        gone = store.add("已删机密")
+        store.delete(gone.id)
         w = MainWindow(store, settings_path=root / "settings.json")
         w.show()
         app.processEvents()
@@ -891,20 +1061,22 @@ def test_eye_masks_text_across_views(app):
 
 
 def test_header_menu_contains_quit_and_minimize(app, monkeypatch):
-    """顶部栏右键菜单含退出与最小化(替换模块内 QMenu 避免真弹菜单)。"""
+    """顶部/页面菜单内容正确,并统一使用当前主题的菜单样式。"""
     from sticky_tasks import main_window as mw
+    from sticky_tasks.i18n import t
+    from sticky_tasks.task_item import MENU_BG_ALPHA, menu_qss
 
-    captured = {}
+    captured = []
 
-    class FakeMenu:
-        def __init__(self, parent=None):
-            self._texts = []
-
-        def addAction(self, text, slot=None):
-            self._texts.append(text)
-
+    class FakeMenu(mw.QMenu):
         def exec(self, *args):
-            captured["actions"] = list(self._texts)
+            captured.append((
+                self.styleSheet(),
+                [a.text() for a in self.actions()],
+                self.testAttribute(Qt.WA_TranslucentBackground),
+                bool(self.windowFlags() & Qt.FramelessWindowHint),
+                bool(self.windowFlags() & Qt.NoDropShadowWindowHint),
+            ))
             return None
 
     monkeypatch.setattr(mw, "QMenu", FakeMenu)
@@ -912,7 +1084,14 @@ def test_header_menu_contains_quit_and_minimize(app, monkeypatch):
         store = TaskStore(Path(d) / "tasks.json")
         w = MainWindow(store, settings_path=Path(d) / "settings.json")
         w.show_header_menu(QPoint(0, 0))
-    assert captured["actions"][-2:] == ["退出", "最小化"]
+        w._show_page_menu(QPoint(0, 0))
+
+    assert captured[0][0] == menu_qss(w.theme)
+    assert f", {MENU_BG_ALPHA});" in captured[0][0]
+    assert captured[0][1][-2:] == ["退出", "最小化"]
+    assert captured[0][2:] == (True, True, True)
+    assert captured[1][0] == menu_qss(w.theme)
+    assert captured[1][1] == [t("page.delete_menu")]
 
 
 def test_locked_header_right_click_is_ignored(app, monkeypatch):
@@ -1062,8 +1241,8 @@ def test_path_row_dot_is_read_only(app, monkeypatch, tmp_path):
     w.close()
 
 
-def test_new_task_placed_after_pending_before_completed(app):
-    """新增条目落在未完成条目末尾,已完成的仍在它下面。"""
+def test_new_task_appends_at_list_end(app):
+    """新增条目落在列表最下方条目之后,已完成的也在它上面。"""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         store = TaskStore(root / "tasks.json")
@@ -1083,7 +1262,7 @@ def test_new_task_placed_after_pending_before_completed(app):
         new_item._on_editing_finished()
         app.processEvents()
 
-        expected = [first.id, new_item.task.id, done.id]
+        expected = [first.id, done.id, new_item.task.id]
         assert [t.id for t in store.ordered_active(True)] == expected
         assert [row.task.id for row in w._ordered_task_items()] == expected
         w.close()
@@ -1280,10 +1459,11 @@ def test_drag_into_group_changes_parent(app):
 
         dragged = w._active_items[other.id]
         target = w._active_items[child.id]
-        press_global = dragged.label.mapToGlobal(dragged.label.rect().center())
+        press_pos = QPoint(4, dragged.label.height() // 2)
+        press_global = dragged.label.mapToGlobal(press_pos)
         press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPointF(dragged.label.rect().center()),
+            QPointF(press_pos),
             QPointF(press_global),
             Qt.LeftButton,
             Qt.LeftButton,
@@ -1385,6 +1565,47 @@ def test_leaving_row_clears_hover_so_rows_do_not_stay_lit(app):
         assert [k for k, v in w._active_items.items() if v._hovered] == [other.id]
 
 
+def test_finishing_edit_clears_hover_highlight(app):
+    """回车结束编辑后不应残留悬停底色。
+
+    编辑期间整行不画悬停底色;切回展示页时只有文字区域重绘,若不清悬停态,
+    画出来的底色会被裁成文字后面一块方矩形。退出编辑要清掉悬停并整行重绘。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("改这一行")
+        w = MainWindow(store)
+        w.show()
+        app.processEvents()
+        item = list(w._active_items.values())[0]
+
+        item.enterEvent(_enter_event(item))
+        assert item._hovered is True
+
+        item.start_edit()
+        app.processEvents()
+        item.edit.setPlainText("改这一行")
+        item._on_editing_finished()
+        app.processEvents()
+
+        assert item.stack.currentIndex() == 0
+        assert item._hovered is False
+        assert item.dot._row_hovered is False
+        assert item.plus._active is False
+
+        # 整行渲染里不应再出现悬停底色(分隔线用的不是这个颜色)
+        hover = item._hover_color
+        want = (hover.red(), hover.green(), hover.blue(), hover.alpha())
+        img = item.grab().toImage()
+        hits = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if (c.red(), c.green(), c.blue(), c.alpha()) == want:
+                    hits += 1
+        assert hits == 0
+
+
 def test_history_window_shows_parent_task_name(app):
     """历史列表按时间排,父子不折叠,所以要能看出子项属于哪条任务。"""
     from sticky_tasks.task_item import TEXT_MASK
@@ -1396,7 +1617,7 @@ def test_history_window_shows_parent_task_name(app):
         child = store.add("写周报", parent_id=parent.id)
         alone = store.add("独立任务")
         w = MainWindow(store, settings_path=root / "settings.json")
-        w.on_complete(parent.id)      # 父项完成会连带子项
+        w.on_delete(parent.id)      # 删除父项会连带子项
         app.processEvents()
 
         w.open_history()
@@ -1440,10 +1661,11 @@ def test_drag_persists_when_last_moves_do_not_change_order(app):
 
         dragged = w._active_items[row_c.id]
         target = w._active_items[row_b.id]
-        press_global = dragged.label.mapToGlobal(dragged.label.rect().center())
+        press_pos = QPoint(4, dragged.label.height() // 2)
+        press_global = dragged.label.mapToGlobal(press_pos)
         press = QMouseEvent(
             QEvent.MouseButtonPress,
-            QPointF(dragged.label.rect().center()),
+            QPointF(press_pos),
             QPointF(press_global),
             Qt.LeftButton,
             Qt.LeftButton,
@@ -1990,6 +2212,18 @@ def test_hover_clock_shows_daily_quote_bubble(app, monkeypatch, tmp_path):
     w.close()
 
 
+def test_quote_bubble_wraps_at_window_width(app):
+    """长格言按可用宽度换行,不再固定卡在 240px;出处行保持单独成行。"""
+    from sticky_tasks.main_window import QuoteBubble
+
+    bubble = QuoteBubble()
+    body = "这是一条很长的格言内容" * 12 + "\n—— 某人"
+    bubble.set_quote(body, 600)
+    assert bubble.width() >= 500
+    assert bubble.width() <= 602
+    assert bubble.height() > 20
+
+
 def test_quote_bubble_hidden_while_clock_off(app, monkeypatch, tmp_path):
     """时钟关着时不弹格言;打开后悬停出现,再关掉立即收起。"""
     from datetime import date
@@ -2108,9 +2342,7 @@ def test_markdown_export_then_import_replaces_tasks(app, tmp_path, monkeypatch):
     monkeypatch.setattr(
         mw.QFileDialog, "getOpenFileName", lambda *a, **k: (str(target), ""),
     )
-    monkeypatch.setattr(
-        mw.QMessageBox, "question", lambda *a, **k: mw.QMessageBox.Yes,
-    )
+    monkeypatch.setattr(w, "_choose_import_mode", lambda: "overwrite")
     QTest.mouseClick(w.import_btn, Qt.LeftButton)
     app.processEvents()
 
@@ -2118,6 +2350,46 @@ def test_markdown_export_then_import_replaces_tasks(app, tmp_path, monkeypatch):
     assert [t.text for t in tasks] == ["乙", "丙", "丁"]
     assert store.get(tasks[1].id).parent_id == tasks[0].id
     assert tasks[2].completed
+    w.close()
+
+
+def test_markdown_import_can_append_to_new_pages(
+    app, tmp_path, monkeypatch,
+):
+    """选"导入到新页面"时保留现有任务与历史,按文件页结构追加。"""
+    from sticky_tasks import main_window as mw
+
+    store = TaskStore(tmp_path / "tasks.json")
+    keep = store.add("原有")
+    gone = store.add("历史")
+    store.delete(gone.id)
+    old_page = store.current_page_id
+    w = MainWindow(store)
+    w.show()
+    app.processEvents()
+
+    target = tmp_path / "in.md"
+    target.write_text(
+        "## 第 1 页\n- [ ] 新甲\n\n## 第 2 页\n- [ ] 新乙\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        mw.QFileDialog, "getOpenFileName", lambda *a, **k: (str(target), ""),
+    )
+    monkeypatch.setattr(w, "_choose_import_mode", lambda: "new")
+    QTest.mouseClick(w.import_btn, Qt.LeftButton)
+    app.processEvents()
+
+    assert store.get(keep.id) is not None
+    assert store.get(gone.id).deleted is True
+    assert len(store.pages) == 3
+    assert store.pages[0] == old_page
+    assert store.current_page_id == store.pages[1]
+    assert store.current_page_id != old_page
+    assert [
+        t.text for t in store.ordered_active(
+            include_completed=True, page_id=store.current_page_id)
+    ] == ["新甲"]
     w.close()
 
 
@@ -2208,41 +2480,6 @@ def test_qe_keys_page_when_not_editing(app):
         app.processEvents()
         assert w.page_label.text() == "1/2"
         assert "qe" in item.edit.toPlainText()
-        w.close()
-
-
-def test_tab_key_adds_task_when_not_editing(app):
-    """窗口有焦点且不在编辑时按 Tab 新建任务;编辑中 Tab 不新建。"""
-    with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        store = TaskStore(root / "tasks.json")
-        store.add("已有")
-        w = MainWindow(store, settings_path=root / "settings.json")
-        w.show()
-        app.processEvents()
-
-        QTest.keyClick(app.focusWidget() or w, Qt.Key_Tab)
-        app.processEvents()
-        active = store.active_tasks()
-        assert len(active) == 2
-        new_item = w._active_items[active[-1].id]
-        assert new_item.stack.currentIndex() == new_item._EDIT_PAGE
-
-        # 编辑中按 Tab 只是普通输入(制表符),不会又新建一条
-        new_item.start_edit()
-        app.processEvents()
-        QTest.keyClick(new_item.edit, Qt.Key_Tab)
-        app.processEvents()
-        assert len(store.active_tasks()) == 2
-
-        # 锁定态 Tab 不生效
-        new_item.edit.setPlainText("新任务")
-        new_item._on_editing_finished()
-        app.processEvents()
-        w.set_locked(True)
-        QTest.keyClick(w, Qt.Key_Tab)
-        app.processEvents()
-        assert len(store.active_tasks()) == 2
         w.close()
 
 
@@ -2588,6 +2825,47 @@ def test_path_task_gets_open_button_and_click_opens(app, monkeypatch, tmp_path):
     w.close()
 
 
+def test_open_target_accepts_paths_and_web_urls(tmp_path):
+    """本机路径与 http(s) 网址都算可打开;其它写法仍不认。"""
+    from sticky_tasks.task_item import open_target, web_url_target
+
+    target = tmp_path / "note.txt"
+    target.write_text("hi", encoding="utf-8")
+    assert open_target(str(target)) == (str(target), False)
+    assert open_target("http://example.com") == ("http://example.com", True)
+    assert open_target("HTTPS://Example.com/a") == (
+        "HTTPS://Example.com/a", True)
+
+    assert web_url_target("www.example.com") is None
+    assert web_url_target("example.com") is None
+    assert web_url_target("ftp://example.com") is None
+    assert web_url_target("https://") is None
+    assert web_url_target("https://a\nhttps://b") is None
+    assert web_url_target("") is None
+    assert open_target("买牛奶") is None
+
+
+def test_web_url_task_gets_open_button_and_opens_in_browser(
+    app, monkeypatch, tmp_path,
+):
+    """网址行和文件行一样可打开,但没有"打开所在文件夹"。"""
+    url = "https://example.com/docs?q=1"
+    store, w, task, opened = _path_window(tmp_path, url, monkeypatch)
+    item = w._active_items[task.id]
+    assert item._open_path == url
+    assert item._open_is_url is True
+    assert item.open_btn.isVisible()
+    assert not item.folder_btn.isVisible()
+    assert item.dot._openable is True
+    assert item.star.isVisible() is False
+    assert item.label.font().underline()
+
+    QTest.mouseClick(item.open_btn, Qt.LeftButton)
+    assert [u.toString() for u in opened] == [url]
+    assert opened[0].isLocalFile() is False
+    w.close()
+
+
 def test_plain_text_task_has_no_open_button(app, monkeypatch, tmp_path):
     store, w, task, opened = _path_window(tmp_path, "买牛奶", monkeypatch)
     item = w._active_items[task.id]
@@ -2833,6 +3111,191 @@ def test_per_task_private_hides_row_and_persists(app, monkeypatch, tmp_path):
     w.close()
 
 
+def test_link_privacy_masks_content_but_keeps_link(app, monkeypatch, tmp_path):
+    """链接隐私:只遮住输入的链接内容;关键词、链接观感、入口照常。"""
+    from sticky_tasks.task_store import TaskStore
+
+    target = tmp_path / "build.log"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    store.set_link_keyword(task.id, "日志")
+    item = w._active_items[task.id]
+    item.refresh_link_keyword()
+    QTest.qWait(20)
+    assert item.open_btn.isVisible()
+    assert item.keyword.isVisible()
+    assert item.label.font().underline()
+    assert item.label.text() != "•••"
+    gap_before = item.open_btn.x() - (item.label.x() + item.label.width())
+
+    item._toggle_link_private()
+    QTest.qWait(20)
+    assert store.get(task.id).link_private is True
+    assert store.get(task.id).private is False
+    assert item.label.text() == "•••"          # 链接内容被遮住
+    gap_after = item.open_btn.x() - (item.label.x() + item.label.width())
+    assert gap_after == gap_before              # 图标按原间距紧跟三个点
+    assert item.label.font().underline()       # 链接观感不变
+    assert "rgba(" in item.label.styleSheet()  # 仍是链接强调色
+    assert item._open_path == str(target)
+    assert item.dot._openable is True
+    assert item.keyword.isVisible()            # 关键词标签保留
+    assert item.keyword.cursor().shape() == Qt.PointingHandCursor
+    assert item.open_btn.isVisible()           # 入口图标不受影响
+    # 关键词仍在,可继续编辑;正文只读
+    item.start_keyword_edit()
+    assert item._keyword_editing
+    item._cancel_keyword_edit()
+    item.start_edit()
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+    # 关键词仍是打开入口
+    QTest.mouseClick(item.keyword, Qt.LeftButton)
+    assert [Path(u.toLocalFile()) for u in opened] == [target]
+
+    # 与内容隐私互斥:切到隐私全部后链接隐私自动取消,关键词一并收起
+    item._toggle_private()
+    QTest.qWait(20)
+    assert store.get(task.id).private is True
+    assert store.get(task.id).link_private is False
+    assert item.label.text() == "•••"
+    assert item.label.font().underline()       # 三点与隐私链接同观感
+    assert "rgba(" in item.label.styleSheet()
+    assert not item.keyword.isVisible()
+    # 关键词标签不可见时不能设置关键词;正文仍只读
+    item.start_keyword_edit()
+    assert not item._keyword_editing
+    item.start_edit()
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+    assert not item.open_btn.isVisible()
+    reloaded = TaskStore(tmp_path / "tasks.json").get(task.id)
+    assert reloaded.private is True
+    assert reloaded.link_private is False
+
+    item._toggle_private()
+    QTest.qWait(20)
+    assert item._open_path == str(target)
+    assert item.open_btn.isVisible()
+    # 恢复普通状态后正文可编辑
+    item.start_edit()
+    assert item.stack.currentIndex() == item._EDIT_PAGE
+    item._on_editing_finished()
+    w.close()
+
+
+def test_privacy_blocks_editing_on_plain_rows(app, tmp_path):
+    """普通条目:单条隐私/全局隐私下正文不可编辑,恢复后可编辑。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("买牛奶")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+    item.start_edit()
+    assert item.stack.currentIndex() == item._EDIT_PAGE
+    item._on_editing_finished()
+
+    item._toggle_private()
+    QTest.qWait(20)
+    item.start_edit()
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+
+    item._toggle_private()
+    QTest.qWait(20)
+    w.set_text_hidden(True)
+    app.processEvents()
+    item.start_edit()
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+
+    # 编辑中途打开全局隐私:自动退出编辑
+    w.set_text_hidden(False)
+    app.processEvents()
+    item.start_edit()
+    assert item.stack.currentIndex() == item._EDIT_PAGE
+    w.set_text_hidden(True)
+    app.processEvents()
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+
+    w.set_text_hidden(False)
+    app.processEvents()
+    item.start_edit()
+    assert item.stack.currentIndex() == item._EDIT_PAGE
+    item._on_editing_finished()
+    w.close()
+
+
+def test_edit_action_hidden_while_privacy_on(app, monkeypatch, tmp_path):
+    """隐私态正文只读时,右键菜单直接不出现"编辑"。"""
+    from PySide6.QtGui import QContextMenuEvent
+
+    from sticky_tasks import task_item as ti
+    from sticky_tasks.i18n import t
+
+    target = tmp_path / "secret.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, _opened = _path_window(tmp_path, str(target), monkeypatch)
+    item = w._active_items[task.id]
+    captured = []
+
+    class FakeMenu(ti.QMenu):
+        def exec(self, *args, **kwargs):
+            captured.append((
+                self.styleSheet(),
+                [a.text() for a in self.actions() if not a.isSeparator()]))
+            return None
+
+    monkeypatch.setattr(ti, "QMenu", FakeMenu)
+
+    def open_menu():
+        item.contextMenuEvent(QContextMenuEvent(
+            QContextMenuEvent.Mouse, QPoint(10, 10), QPoint(10, 10)))
+
+    open_menu()
+    assert captured[-1][0] == ti.menu_qss(item._theme)
+    assert t("task.edit") in captured[-1][1]
+    item._toggle_private()
+    QTest.qWait(20)
+    open_menu()
+    assert t("task.edit") not in captured[-1][1]
+    w.close()
+
+
+def test_link_privacy_toggle_keeps_sibling_elision(app, monkeypatch, tmp_path):
+    """解除一条链接的隐私全部,同页其他行的省略宽度保持不变。"""
+    from sticky_tasks import task_item as ti
+
+    class FakeDesktop:
+        @staticmethod
+        def openUrl(url):
+            pass
+
+    monkeypatch.setattr(ti, "QDesktopServices", FakeDesktop)
+    store = TaskStore(tmp_path / "tasks.json")
+    ids = []
+    for i in range(6):
+        target = tmp_path / (
+            f"long_project_report_alpha_beta_gamma_delta_{i}_final.md")
+        target.write_text("x", encoding="utf-8")
+        task = store.add(str(target))
+        store.set_link_keyword(task.id, f"报告{i}")
+        ids.append(task.id)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.resize(420, 300)
+    w.show()
+    QTest.qWait(150)
+    items = [w._active_items[i] for i in ids]
+    snapshot = [(it.label.width(), it.label.text()) for it in items]
+    siblings = snapshot[1:]
+
+    items[0]._toggle_private()
+    QTest.qWait(60)
+    assert [(it.label.width(), it.label.text()) for it in items[1:]] == siblings
+    items[0]._toggle_private()
+    QTest.qWait(60)
+    assert [(it.label.width(), it.label.text()) for it in items[1:]] == siblings
+    assert (items[0].label.width(), items[0].label.text()) == snapshot[0]
+    w.close()
+
+
 def test_locked_path_task_keeps_open_button_clickable(app, monkeypatch, tmp_path):
     target = tmp_path / "locked.txt"
     target.write_text("x", encoding="utf-8")
@@ -2898,4 +3361,234 @@ def test_path_row_has_no_star(app, monkeypatch, tmp_path):
     app.processEvents()
     assert plain_item.star.isVisible() is False
     assert plain_item.open_btn.isVisible()
+    w.close()
+
+# ---- 截图 ----
+def _paste_image(item, width=24, height=16, color=Qt.red):
+    image = QImage(width, height, QImage.Format_RGB32)
+    image.fill(color)
+    mime = QMimeData()
+    mime.setImageData(image)
+    item.edit.insertFromMimeData(mime)
+
+
+def _window_with_task(app, tmp_path, text="带图任务"):
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add(text)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    return store, task, w
+
+
+def test_paste_screenshot_shows_badge_immediately(app, tmp_path):
+    """方案 B:粘贴后不退出编辑,编辑框右侧角标立即出现。"""
+    store, task, w = _window_with_task(app, tmp_path)
+    item = w._active_items[task.id]
+    item.start_edit()
+
+    _paste_image(item)
+    app.processEvents()
+
+    assert len(store.get(task.id).images) == 1
+    assert store.image_files(store.get(task.id))
+    assert item.edit.toPlainText() == "带图任务"   # 图片不进正文
+    assert item.edit_image_box.isVisible()
+    assert not item.image_btn.isVisible()          # 展示页还没切回来
+    # 角标对齐展示态图标所在位置,编辑前后不跳位
+    badge_pos = item.edit_image_btn.mapTo(item.stack, QPoint(0, 0))
+    assert badge_pos == item.image_btn.mapTo(item.stack, QPoint(0, 0))
+
+    item._on_editing_finished()
+    app.processEvents()
+
+    assert not item.edit_image_box.isVisible()
+    assert item.image_btn.isVisible()
+    assert item.image_btn.mapTo(item.stack, QPoint(0, 0)) == badge_pos
+    w.close()
+
+
+def test_paste_multiple_screenshots_shows_count(app, tmp_path):
+    store, task, w = _window_with_task(app, tmp_path)
+    item = w._active_items[task.id]
+    item.start_edit()
+
+    _paste_image(item, 24, 16, Qt.red)
+    _paste_image(item, 32, 20, Qt.blue)
+    app.processEvents()
+
+    assert len(store.get(task.id).images) == 2
+    assert len(store.image_files(store.get(task.id))) == 2
+    assert item.edit_image_count.text() == "2"
+    assert item.edit_image_count.isVisible()
+
+    item._on_editing_finished()
+    app.processEvents()
+
+    assert item.image_count.text() == "2"
+    assert item.image_count.isVisible()
+    assert item.image_btn.isVisible()
+    w.close()
+
+
+def test_image_picker_menu_uses_app_menu_style(app, tmp_path, monkeypatch):
+    """多图选择菜单复用任务右键菜单的主题化样式。"""
+    from sticky_tasks import main_window as mw
+    from sticky_tasks.i18n import t
+    from sticky_tasks.task_item import menu_qss
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("任务")
+    store.append_image(task.id, b"one")
+    store.append_image(task.id, b"two")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    captured = []
+
+    class FakeMenu(mw.QMenu):
+        def exec(self, *args, **kwargs):
+            captured.append(
+                (self.styleSheet(), [a.text() for a in self.actions()]))
+            return None
+
+    monkeypatch.setattr(mw, "QMenu", FakeMenu)
+    w.on_task_image_open(task.id)
+
+    assert captured == [(
+        menu_qss(w.theme),
+        [t("task.image_item", n=1), t("task.image_item", n=2)],
+    )]
+    w.close()
+
+
+def test_paste_plain_text_still_goes_into_edit(app, tmp_path):
+    store, task, w = _window_with_task(app, tmp_path, "任务")
+    item = w._active_items[task.id]
+    item.start_edit()
+    mime = QMimeData()
+    mime.setText("追加")
+    item.edit.insertFromMimeData(mime)
+    app.processEvents()
+
+    assert "追加" in item.edit.toPlainText()
+    assert store.get(task.id).images == []
+    w.close()
+
+
+def test_paste_with_text_and_image_prefers_text(app, tmp_path):
+    """表格/网页复制同时带位图和文本,应按文本粘贴,不当成截图。"""
+    store, task, w = _window_with_task(app, tmp_path, "任务")
+    item = w._active_items[task.id]
+    item.start_edit()
+    image = QImage(24, 16, QImage.Format_RGB32)
+    image.fill(Qt.red)
+    mime = QMimeData()
+    mime.setImageData(image)
+    mime.setText("粘贴文本")
+    item.edit.insertFromMimeData(mime)
+    app.processEvents()
+
+    assert "粘贴文本" in item.edit.toPlainText()
+    assert store.get(task.id).images == []
+    w.close()
+
+
+def test_screenshot_icons_hidden_by_privacy(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("秘密截图")
+    store.append_image(task.id, b"one")
+    store.append_image(task.id, b"two")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+
+    item = w._active_items[task.id]
+    assert item.image_btn.isVisible()
+    assert item.image_count.isVisible()
+
+    w.set_text_hidden(True)
+    app.processEvents()
+    assert not item.image_btn.isVisible()
+    assert not item.image_count.isVisible()
+
+    w.set_text_hidden(False)
+    item._toggle_private()
+    app.processEvents()
+    assert not item.image_btn.isVisible()
+
+    item._toggle_private()
+    app.processEvents()
+    assert item.image_btn.isVisible()
+    w.close()
+
+
+def test_remove_single_screenshot_keeps_the_others(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("任务")
+    store.append_image(task.id, b"one")
+    store.append_image(task.id, b"two")
+    first_rel, first_path = store.image_files(store.get(task.id))[0]
+    _, second_path = store.image_files(store.get(task.id))[1]
+
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+
+    w.on_task_image_removed(task.id, first_rel)
+    app.processEvents()
+
+    assert not Path(first_path).exists()
+    assert Path(second_path).is_file()
+    assert len(store.get(task.id).images) == 1
+    assert item.image_btn.isVisible()
+    assert not item.image_count.isVisible()   # 只剩一张,数量角标收起
+
+    w.on_task_image_removed(task.id)
+    app.processEvents()
+
+    assert store.get(task.id).images == []
+    assert not item.image_btn.isVisible()
+    w.close()
+
+
+def test_open_missing_screenshot_clears_entries(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("任务")
+    store.append_image(task.id, b"png")
+    for _, path in store.image_files(store.get(task.id)):
+        Path(path).unlink()
+
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+
+    w.on_task_image_open(task.id)
+    app.processEvents()
+
+    assert store.get(task.id).images == []
+    assert not item.image_btn.isVisible()
+    w.close()
+
+
+def test_paste_beyond_image_limit_warns(app, tmp_path, monkeypatch):
+    import sticky_tasks.main_window as mw_module
+    from sticky_tasks.task_store import MAX_IMAGES
+
+    store, task, w = _window_with_task(app, tmp_path)
+    for index in range(MAX_IMAGES):
+        assert store.append_image(task.id, b"png-%d" % index) is True
+
+    warned = []
+    monkeypatch.setattr(
+        mw_module.dialogs, "warning",
+        lambda *args, **kwargs: warned.append(args),
+    )
+    w.on_task_image_pasted(task.id, b"extra")
+    app.processEvents()
+
+    assert warned
+    assert len(store.get(task.id).images) == MAX_IMAGES
     w.close()

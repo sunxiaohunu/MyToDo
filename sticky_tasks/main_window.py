@@ -26,19 +26,19 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QSizePolicy,
 )
 from PySide6.QtCore import (
-    Qt, QEvent, QSize, QPoint, QPointF, QRectF, Signal,
+    Qt, QEvent, QSize, QPoint, QPointF, QRectF, Signal, QUrl,
     QPropertyAnimation, QParallelAnimationGroup, QEasingCurve,
-    QAbstractAnimation, QTimer, QStandardPaths,
+    QAbstractAnimation, QTimer, QStandardPaths, QCoreApplication,
 )
 from PySide6.QtGui import (
     QCursor, QPixmap, QPainter, QPainterPath, QColor, QIcon, QFont, QPen,
-    QShortcut, QKeySequence, QTextDocument,
+    QShortcut, QKeySequence, QTextDocument, QDesktopServices,
 )
 
-from . import APP_NAME
+from . import APP_NAME, dialogs
 from .i18n import t, get_language
-from .task_store import TaskStore
-from .task_item import TaskItem
+from .task_store import TaskStore, MAX_IMAGES
+from .task_item import TaskItem, style_menu
 from .app_paths import SETTINGS_FILE
 from .app_settings import AppSettings, Theme
 from .settings_dialog import SettingsWindow
@@ -49,6 +49,7 @@ from .markdown_io import (
     weekday_label,
 )
 from .quotes import pick_quote
+
 
 def build_qss(t: Theme) -> str:
     """根据主题动态生成 QSS。"""
@@ -88,13 +89,13 @@ QLabel#taskText {{
     padding: 0px;
 }}
 QPlainTextEdit#taskEdit {{
-    background: rgba({hl.red()},{hl.green()},{hl.blue()},12);
-    border: 1px solid rgba({acc.red()}, {acc.green()}, {acc.blue()}, 140);
-    border-radius: 8px;
+    background: transparent;
+    border: none;
+    border-radius: 0px;
     color: {txt.name()};
     font-size: {t.font_size}px;
     font-family: "{t.font_family}";
-    padding: 5px 7px;
+    padding: 0px;
 }}
 QLineEdit#taskKeywordEdit {{
     background: rgba({acc.red()},{acc.green()},{acc.blue()},55);
@@ -105,6 +106,14 @@ QLineEdit#taskKeywordEdit {{
     font-size: {t.font_size}px;
     font-family: "{t.font_family}";
     padding: 0px 6px;
+}}
+QLabel#taskImageCount {{
+    background: transparent;
+    border: none;
+    color: rgba({ico.red()},{ico.green()},{ico.blue()},215);
+    font-size: {max(9, t.font_size - 3)}px;
+    font-family: "{t.font_family}";
+    padding: 0px;
 }}
 QLabel#titleLabel {{
     color: {t.fixed_title_color.name()};
@@ -138,12 +147,11 @@ QPushButton#inlineAddBtn {{
     border-radius: 9px;
     font-size: 20px;
     font-weight: 600;
-    text-align: left;
-    padding: 5px 0 5px 16px;
+    text-align: center;
+    padding: 0px;
 }}
 QPushButton#inlineAddBtn:hover {{
     color: {acc.name()};
-    background: rgba({hl.red()}, {hl.green()}, {hl.blue()}, {hl.alpha()});
 }}
 QPushButton#settingsBtn {{
     background: transparent;
@@ -475,7 +483,7 @@ FRIDAY_EMOJI = "😃"
 class QuoteBubble(QLabel):
     """每日格言气泡:悬停时钟时浮在时钟上方,纯展示,不接收鼠标。"""
 
-    MAX_TEXT_W = 240  # 文本区最大宽度,超出自动换行
+    MAX_TEXT_W = 240  # 无可用宽度传入时的兜底上限
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -489,9 +497,10 @@ class QuoteBubble(QLabel):
         # QSS 字号必须在测量前生效,否则按默认字体量出的宽高偏小、文字被截
         self.ensurePolished()
         self.setText(text)
+        # 只在窗口放不下时换行;出处行由调用方事先断成单独一行
         limit = self.MAX_TEXT_W
         if max_text_w:
-            limit = max(80, min(limit, int(max_text_w)))
+            limit = max(80, int(max_text_w))
         doc = QTextDocument()
         doc.setDefaultFont(self.font())
         doc.setPlainText(text)
@@ -591,6 +600,7 @@ class MainWindow(QWidget):
         self._resize_start_geo = None
         self._resize_origin = None
         self._edge_watch_ready = False
+        self._first_frame_settled = False
         self._cursor_overriding = False  # 是否已压入应用级 resize 光标
         self._settings_dirty = False
         self._settings_save_timer = QTimer(self)
@@ -668,12 +678,11 @@ class MainWindow(QWidget):
         # ---- 行内加号:放进列表里,始终紧跟最后一个任务 ----
         self._inline_add_btn = QPushButton("+")
         self._inline_add_btn.setObjectName("inlineAddBtn")
-        self._inline_add_btn.setFixedHeight(36)
+        self._inline_add_btn.setFixedSize(36, 36)  # 只包住符号,右侧空白无悬停/点击态
         self._inline_add_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self._inline_add_btn.setFocusPolicy(Qt.NoFocus)
-        self._inline_add_btn.setToolTip(t("main.new_tooltip"))
         self._inline_add_btn.clicked.connect(self.add_task)
-        self.list_layout.addWidget(self._inline_add_btn)
+        self.list_layout.addWidget(self._inline_add_btn, 0, Qt.AlignLeft)
 
         # ---- 空列表引导提示(紧跟加号之后;不占用任务的索引空间)----
         self._empty_hint = QLabel(t("main.empty_hint"))
@@ -962,6 +971,10 @@ class MainWindow(QWidget):
         item.star_toggled.connect(self.on_star_changed)
         item.keyword_changed.connect(self.on_link_keyword_changed)
         item.private_changed.connect(self.on_private_changed)
+        item.link_private_changed.connect(self.on_link_private_changed)
+        item.image_pasted.connect(self.on_task_image_pasted)
+        item.image_open.connect(self.on_task_image_open)
+        item.image_remove.connect(self.on_task_image_removed)
         item.drag_started.connect(self._on_task_drag_started)
         item.drag_moved.connect(self._on_task_drag_moved)
         item.drag_finished.connect(self._on_task_drag_finished)
@@ -1092,20 +1105,78 @@ class MainWindow(QWidget):
         """单条隐私切换后落盘;行内已自行切到遮罩态。"""
         self.store.set_private(task_id, private)
 
+    def on_link_private_changed(self, task_id, link_private):
+        """链接隐私切换后落盘;行内已自行收起或恢复打开入口。"""
+        self.store.set_link_private(task_id, link_private)
+
     def on_link_keyword_changed(self, task_id, keyword):
         """关键词就地编辑提交后持久化;输入框由行内自己收起。"""
         self.store.set_link_keyword(task_id, keyword)
 
+    def on_task_image_pasted(self, task_id, data):
+        """编辑框里粘贴的截图:追加到数据目录并立即显示图片角标。"""
+        task = self.store.get(task_id)
+        if task is None:
+            return
+        if len(task.images) >= MAX_IMAGES:
+            dialogs.warning(
+                self, APP_NAME, t("task.image_limit", limit=MAX_IMAGES))
+            return
+        if not self.store.append_image(task_id, data):
+            dialogs.warning(self, APP_NAME, t("task.image_save_failed"))
+            return
+        item = self._active_items.get(task_id)
+        if item is not None:
+            item.refresh_image()
+
+    def on_task_image_open(self, task_id):
+        """点击图片入口:一张直接打开;多张先选第几张再打开。"""
+        task = self.store.get(task_id)
+        files = self.store.image_files(task) if task is not None else []
+        if not files:
+            if task is not None and task.images:
+                self.store.clear_images(task_id)
+                item = self._active_items.get(task_id)
+                if item is not None:
+                    item.refresh_image()
+            return
+        if len(files) == 1:
+            self._open_image_file(files[0][1])
+            return
+        menu = QMenu(self)
+        style_menu(menu, self.theme)
+        choices = []
+        for index, (_, path) in enumerate(files, start=1):
+            choices.append((
+                menu.addAction(t("task.image_item", n=index)), path,
+            ))
+        chosen = menu.exec(QCursor.pos())
+        for action, path in choices:
+            if chosen is action:
+                self._open_image_file(path)
+                return
+
+    @staticmethod
+    def _open_image_file(path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def on_task_image_removed(self, task_id, rel=""):
+        """移除截图:rel 为空清空全部,否则只删指定那一张。"""
+        if rel:
+            self.store.remove_image(task_id, rel)
+        else:
+            self.store.clear_images(task_id)
+        item = self._active_items.get(task_id)
+        if item is not None:
+            item.refresh_image()
+
     def keyPressEvent(self, event):
-        """窗口级快捷键:Tab 新建任务,Q/E 翻页。
+        """窗口级快捷键:Q/E 翻页。
 
         窗口获得键盘焦点且没在编辑任务文本时生效。编辑框会自己消费
         字母和 Tab(保持输入法/制表符的默认行为),不会走到这里。
         """
         if event.modifiers() == Qt.NoModifier:
-            if event.key() == Qt.Key_Tab:
-                self.add_task()
-                return
             if event.key() == Qt.Key_Q:
                 self.switch_page(-1)
                 return
@@ -1482,6 +1553,7 @@ class MainWindow(QWidget):
         if self._locked:
             return
         menu = QMenu(self)
+        style_menu(menu, self.theme)
         act_delete = menu.addAction(t("page.delete_menu"))
         if len(self.store.pages) <= 1:
             act_delete.setEnabled(False)
@@ -1736,7 +1808,7 @@ class MainWindow(QWidget):
         """把当前全部任务存为带日期的 Markdown 文件(可选保存位置)。"""
         if self._locked:
             return
-        name = f"MyToDo-{datetime.now():%Y-%m-%d}.md"
+        name = f"{APP_NAME}-{datetime.now():%Y-%m-%d}.md"
         path, _ = QFileDialog.getSaveFileName(
             self, t("main.export_dialog_title"),
             str(Path(self._default_dir()) / name),
@@ -1753,7 +1825,7 @@ class MainWindow(QWidget):
             )
 
     def import_markdown(self):
-        """选择 Markdown 文件,用其中的任务整体替换当前数据。"""
+        """选择 Markdown 文件,追加到新页面或整体覆盖当前数据。"""
         if self._locked:
             return
         path, _ = QFileDialog.getOpenFileName(
@@ -1776,14 +1848,34 @@ class MainWindow(QWidget):
                 self, t("main.import_dialog_title"), t("main.import_empty"),
             )
             return
-        answer = QMessageBox.question(
-            self, t("main.import_dialog_title"), t("main.import_confirm"),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
+        mode = self._choose_import_mode()
+        if mode is None:
             return
-        self.store.replace_tasks(tasks, pages)
+        if mode == "new":
+            self.store.append_pages(tasks, pages)
+        else:
+            self.store.replace_tasks(tasks, pages)
         self._reload_task_views()
+
+    def _choose_import_mode(self):
+        """导入方式:返回 "new"(追加新页面)、"overwrite"(覆盖全部)或 None。"""
+        box = dialogs.message_box(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(t("main.import_dialog_title"))
+        box.setText(t("main.import_choose"))
+        new_btn = box.addButton(
+            t("main.import_to_new_page"), QMessageBox.AcceptRole)
+        over_btn = box.addButton(
+            t("main.import_overwrite"), QMessageBox.DestructiveRole)
+        box.addButton(t("common.cancel"), QMessageBox.RejectRole)
+        box.setDefaultButton(new_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is new_btn:
+            return "new"
+        if clicked is over_btn:
+            return "overwrite"
+        return None
 
     # ---- 设置 ----
     def open_settings(self):
@@ -1936,6 +2028,21 @@ class MainWindow(QWidget):
         """
         super().showEvent(event)
         self._apply_topmost_native(self._always_on_top)
+        if not self._first_frame_settled:
+            self._first_frame_settled = True
+            self._settle_first_frame()
+
+    def _settle_first_frame(self):
+        """首帧前按最终宽度把行高算好。
+
+        窗口刚显示时滚动条还没参与布局,行高会按偏宽的视口算出一版,
+        首帧之后宽度收窄、行高增长,列表看上去像逐层展开。这里先冲洗
+        挂起的布局事件让视口宽度定稿,再同步重算所有可见行。
+        """
+        QCoreApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+        for item in self._active_items.values():
+            item.sync_display_layout()
+        self.list_layout.activate()
 
     def set_always_on_top(self, pinned):
         """切换窗口置顶;状态写入 settings 跨重启保持。
@@ -1977,6 +2084,7 @@ class MainWindow(QWidget):
     def show_header_menu(self, global_pos):
         """上方栏右键菜单:退出/最小化(锁定态不弹,见 HeaderBar)。"""
         menu = QMenu(self)
+        style_menu(menu, self.theme)
         menu.addAction(t("main.menu_quit"), QApplication.quit)
         menu.addAction(t("main.menu_minimize"), self.showMinimized)
         menu.exec(global_pos)
