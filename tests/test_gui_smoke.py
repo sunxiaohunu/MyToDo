@@ -164,7 +164,7 @@ def test_lock_hides_controls_and_unlock_restores(app):
         unlocked_separator_left = item._separator_left()
         assert item.dot.isVisible()
         assert bar.isVisible()
-        assert w.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
+        assert w.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
 
         w.set_locked(True)
         app.processEvents()
@@ -184,7 +184,29 @@ def test_lock_hides_controls_and_unlock_restores(app):
         assert w.header.lock_btn.isVisible()
         assert w.header.lock_btn._locked == False
         assert bar.isVisible()
-        assert w.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
+        assert w.scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
+
+
+def test_height_resize_keeps_task_width_stable(app):
+    """拖动下沿让滚动条从无到有时,任务行宽度不变,不会多折一行。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        store.add("换行边界任务 " * 40)
+        w = MainWindow(store, settings_path=Path(d) / "settings.json")
+        w.resize(320, 600)
+        w.show()
+        app.processEvents()
+
+        item = next(iter(w._active_items.values()))
+        assert w.scroll.verticalScrollBar().maximum() == 0
+        wide = item.label.width()
+        assert wide > 0
+
+        w.resize(320, 240)
+        app.processEvents()
+        assert w.scroll.verticalScrollBar().maximum() > 0
+        assert item.label.width() == wide  # 滚动条占位固定,文本宽度不受高度影响
+        w.close()
 
 
 def test_lock_keeps_clock_visible(app):
@@ -273,11 +295,89 @@ def test_macos_style_header_structure(app):
         w = MainWindow(store)
 
         assert w.header.title_label.text() == "JUST DO IT."
-        assert w.header.height() == 40
+        assert w.header.height() == 36
         assert w.header.lock_btn.width() == 28
         assert w._inline_add_btn.height() == 36
         assert w._inline_add_btn.width() == 36  # 悬停/点击只覆盖符号本身
         assert "font-size: 20px" in w.container.styleSheet()
+
+        # 底栏上沿保留 1px 分隔线,正好压在设置栏上方
+        w.show()
+        app.processEvents()
+        assert w.bottom_sep.height() == 1
+        assert w.bottom_sep.geometry().bottom() < w.corner_bar.geometry().top()
+        # 分隔线左右各缩进 12px,不顶到卡片边缘
+        assert w.bottom_sep.x() == 12
+        assert w.bottom_sep.width() == w.corner_bar.width() - 24
+        w.close()
+
+
+def test_header_minimize_button_minimizes_window(app):
+    """顶部栏减号按钮在锁头左侧,单击后窗口最小化。"""
+    with tempfile.TemporaryDirectory() as d:
+        store = TaskStore(Path(d) / "tasks.json")
+        w = MainWindow(store, settings_path=Path(d) / "settings.json")
+        w.show()
+        app.processEvents()
+
+        assert w.header.min_btn.isVisible()
+        # 标题栏高度和图标间距保持收紧后的固定值
+        assert w.header.height() == 36
+        xs = [
+            btn.mapTo(w.header, QPoint(0, 0)).x()
+            for btn in (
+                w.header.pin_btn, w.header.eye_btn,
+                w.header.min_btn, w.header.lock_btn,
+            )
+        ]
+        gaps = [b - a - 28 for a, b in zip(xs, xs[1:])]
+        assert gaps == [1, 1, 1]
+        assert (
+            w.header.min_btn.mapTo(w.header, QPoint(0, 0)).x()
+            < w.header.lock_btn.mapTo(w.header, QPoint(0, 0)).x()
+        )
+        # 有最小化能力,任务栏点击才会切换最小化并播放系统动画
+        assert w.windowFlags() & Qt.WindowMinimizeButtonHint
+        QTest.mouseClick(w.header.min_btn, Qt.LeftButton)
+        app.processEvents()
+        assert w.isMinimized()
+        w.close()
+
+
+def test_native_caption_style_for_minimize_animation(app):
+    """无边框窗口补回 WS_CAPTION 供 DWM 播放动画,且非客户区压成 0。"""
+    if sys.platform != "win32" or app.platformName() != "windows":
+        pytest.skip("原生样式位只在 Windows 平台可验证")
+    import ctypes
+
+    with tempfile.TemporaryDirectory() as d:
+        w = MainWindow(
+            TaskStore(Path(d) / "tasks.json"),
+            settings_path=Path(d) / "settings.json",
+        )
+        w.setAttribute(Qt.WA_DontShowOnScreen, True)
+        w.show()
+        app.processEvents()
+
+        hwnd = int(w.winId())
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF
+        assert style & 0x00C00000 == 0x00C00000  # WS_CAPTION
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+            ]
+
+        window_rect, client_rect = RECT(), RECT()
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(window_rect))
+        ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(client_rect))
+        assert (client_rect.right - client_rect.left,
+                client_rect.bottom - client_rect.top) == (
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
+        )
+        w.close()
 
 
 def test_task_rows_stay_compact_when_window_grows(app):
@@ -2273,8 +2373,8 @@ def test_friday_face_only_on_friday(app, monkeypatch):
         w.close()
 
 
-def test_friday_face_hidden_when_locked(app, monkeypatch):
-    """锁定隐藏笑脸,解锁后回来;时钟图标不受影响。"""
+def test_friday_face_stays_when_locked(app, monkeypatch):
+    """锁定只隐藏操作按钮,周五笑脸彩蛋和时钟都保留。"""
     from datetime import date
 
     _pin_date(monkeypatch, date(2026, 12, 4))  # 周五
@@ -2290,7 +2390,7 @@ def test_friday_face_hidden_when_locked(app, monkeypatch):
         assert w.friday_face.isVisible()
         w.set_locked(True)
         app.processEvents()
-        assert not w.friday_face.isVisible()
+        assert w.friday_face.isVisible()
         assert w.clock_btn.isVisible()
 
         w.set_locked(False)

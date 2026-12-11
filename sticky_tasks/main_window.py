@@ -7,6 +7,7 @@ from pathlib import Path
 
 if sys.platform == "win32":
     import ctypes
+    import ctypes.wintypes
     _user32 = ctypes.WinDLL("user32")
     # 必须声明 argtypes:HWND_TOPMOST(-1)/HWND_NOTOPMOST(-2) 是 64 位
     # 指针宽度的哨兵值,不声明时 ctypes 按 32 位 int 传递,高字节
@@ -17,13 +18,18 @@ if sys.platform == "win32":
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_uint,
     ]
+    # 读写窗口样式同样要声明指针宽度的 HWND,否则句柄被截成 32 位
+    _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _user32.SetWindowLongW.restype = ctypes.c_long
+    _user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
 else:
     _user32 = None
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QFrame,
     QApplication, QMenu, QGraphicsOpacityEffect, QAbstractButton,
-    QFileDialog, QMessageBox, QSizePolicy,
+    QFileDialog, QMessageBox, QSizePolicy, QScrollBar,
 )
 from PySide6.QtCore import (
     Qt, QEvent, QSize, QPoint, QPointF, QRectF, Signal, QUrl,
@@ -192,6 +198,19 @@ CORNER = 14         # 角 resize 检测范围(缩小避免与右下角设置按�
 # 底部栏固定有 时钟 + 翻页组 + 导入/导出/设置 共 8 个图标位,
 # 窄于此宽度时布局会互相叠压,所以最小宽度跟着这排按钮走。
 MIN_W, MIN_H = 300, 200
+# 无边框窗口也要声明最小化能力:缺 WS_MINIMIZEBOX 时,Windows 会把窗口
+# 当成不可最小化,点任务栏图标不切换,系统的最小化/还原动画也不播放。
+BASE_WINDOW_FLAGS = (
+    Qt.FramelessWindowHint
+    | Qt.WindowMinimizeButtonHint
+    | Qt.WindowSystemMenuHint
+)
+
+# DWM 只给带标题栏样式的窗口播放最小化/还原缩放动画。无边框窗口在显示后
+# 补回 WS_CAPTION,再用 WM_NCCALCSIZE 把非客户区压成 0,界面仍是整块客户区。
+WS_CAPTION = 0x00C00000
+WM_NCCALCSIZE = 0x0083
+GWL_STYLE = -16
 
 
 def _on_segment(a: QPointF, b: QPointF, dist: float) -> QPointF:
@@ -253,18 +272,48 @@ class LockButton(QWidget):
         # 锁梁:锁上=居中扣在锁体上;开锁=整体向右平移错开锁体。
         # (真实挂锁是锁梁绕腿轴前后甩开的三维动作,二维图标画不出深度旋转,
         #  用左右平移来表现这个"甩出"——锁梁错开锁体即表示已开。)
+        # 开锁态末端还要抬高:平移后左腿仍落在锁体上方,不缩腿看起来像没打开。
         shift = 0.0 if locked else 5.0
+        leg_bottom = 14.0 if locked else 11.2
         shackle = QPainterPath()
-        shackle.moveTo(10.0 + shift, 14.0)
+        shackle.moveTo(10.0 + shift, leg_bottom)
         shackle.lineTo(10.0 + shift, 10.2)
         shackle.arcTo(QRectF(10.0 + shift, 6.2, 8.0, 8.0), 180.0, -180.0)
-        shackle.lineTo(18.0 + shift, 14.0)
+        shackle.lineTo(18.0 + shift, leg_bottom)
         p.drawPath(shackle)
         p.end()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.toggled.emit(not self._locked)
+
+class MinimizeButton(QWidget):
+    """最小化按钮:一条短横线,单击把窗口收回任务栏。"""
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._color = QColor("#8e9099")
+        self.setToolTip(t("main.menu_minimize"))
+
+    def set_theme(self, theme: Theme):
+        self._color = theme.icon_color
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(self._color, 1.7)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        # 与眼睛/锁头图标的绘制宽度一致,四个图标视觉间距才均匀
+        p.drawLine(QPointF(6.5, 14.0), QPointF(21.5, 14.0))
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+
 
 class PinButton(QWidget):
     """图钉按钮:置顶/取消置顶。置顶态竖立并高亮,未置顶倾斜置灰。"""
@@ -539,6 +588,19 @@ class PageLabel(QLabel):
         event.accept()
 
 
+class QuietScrollBar(QScrollBar):
+    """内容不满一屏时保持透明,但始终占位。
+
+    滚动条随内容显隐会让视口宽度来回变化 9px,靠近折行边界的任务行
+    在拖动上下沿改变高度时会莫名多折一行;固定占位即可保持行宽恒定。
+    """
+
+    def paintEvent(self, event):
+        if self.maximum() == 0:
+            return
+        super().paintEvent(event)
+
+
 class HeaderBar(QFrame):
     """上方栏:标题、锁头、空白拖动区域及右键菜单。"""
 
@@ -547,10 +609,10 @@ class HeaderBar(QFrame):
         self._window = window
 
         hl = QHBoxLayout(self)
-        hl.setContentsMargins(16, 6, 12, 6)
-        hl.setSpacing(7)
+        hl.setContentsMargins(16, 4, 12, 4)
+        hl.setSpacing(1)
         # 固定高度:锁头隐藏(锁定+鼠标移出)时顶部栏不塌缩
-        self.setFixedHeight(6 + 28 + 6)
+        self.setFixedHeight(4 + 28 + 4)
 
         self.title_label = QLabel("JUST DO IT.")
         self.title_label.setObjectName("titleLabel")
@@ -569,6 +631,13 @@ class HeaderBar(QFrame):
         self.eye_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.eye_btn.toggled.connect(lambda h: window.set_text_hidden(h))
         hl.addWidget(self.eye_btn)
+
+        # 最小化在锁头左侧,锁头固定在最右
+        self.min_btn = MinimizeButton(parent=self)
+        self.min_btn.setFixedSize(28, 28)
+        self.min_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.min_btn.clicked.connect(window.showMinimized)
+        hl.addWidget(self.min_btn)
 
         # 锁头:锁定/解锁窗口(提示文案随状态切换)
         self.lock_btn = LockButton(parent=self)
@@ -624,7 +693,7 @@ class MainWindow(QWidget):
         self.setFont(QFont(self.theme.font_family, 10))
         # 仅无边框;置顶不用 Qt 标志而用原生 API(showEvent),
         # 避免 Qt 标志残留与原生层级不一致导致置顶无法取消
-        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setWindowFlags(BASE_WINDOW_FLAGS)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMinimumSize(MIN_W, MIN_H)
         self.setMouseTracking(True)
@@ -656,18 +725,30 @@ class MainWindow(QWidget):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start()
 
-        # ---- 顶部分隔线 ----
-        self.top_sep = QFrame()
-        self.top_sep.setObjectName("sectionSep")
-        self.top_sep.setFrameShape(QFrame.NoFrame)
-        self.top_sep.setFixedHeight(1)
-        v.addWidget(self.top_sep)
+        def add_section_sep():
+            """左右缩进的 1px 分隔线,避免横线把卡片切成上下两段。"""
+            row = QHBoxLayout()
+            row.setContentsMargins(12, 0, 12, 0)
+            row.setSpacing(0)
+            line = QFrame()
+            line.setObjectName("sectionSep")
+            line.setFrameShape(QFrame.NoFrame)
+            line.setFixedHeight(1)
+            row.addWidget(line)
+            v.addLayout(row)
+            return line
+
+        # ---- 顶部分隔线(左右留白)----
+        self.top_sep = add_section_sep()
 
         # ---- 任务列表(可滚动)----
         self.scroll = QScrollArea()
         self.scroll.setObjectName("listScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 竖向滚动条始终占位:视口宽度不随内容多少变化,缩放高度不会引起换行
+        self.scroll.setVerticalScrollBar(QuietScrollBar(Qt.Vertical, self.scroll))
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.list_widget = QWidget()
         self.list_widget.setObjectName("listWidget")
         self.list_layout = QVBoxLayout(self.list_widget)
@@ -799,6 +880,9 @@ class MainWindow(QWidget):
         self.settings_btn.setIconSize(QSize(16, 16))
         self.settings_btn.clicked.connect(self.open_settings)
         corner_layout.addWidget(self.settings_btn)
+
+        # ---- 底部栏上沿分隔线(与顶部同款)----
+        self.bottom_sep = add_section_sep()
 
         v.addWidget(self.corner_bar)
 
@@ -1642,7 +1726,8 @@ class MainWindow(QWidget):
         )
 
     def _sync_friday_face(self):
-        self.friday_face.setVisible(not self._locked and self._is_friday())
+        # 锁定只隐藏操作按钮,周五笑脸是纯展示彩蛋,两种状态都保留
+        self.friday_face.setVisible(self._is_friday())
 
     def _is_friday(self):
         return datetime.now().weekday() == 4
@@ -1959,6 +2044,7 @@ class MainWindow(QWidget):
         # 图钉与眼睛
         self.header.pin_btn.set_theme(t)
         self.header.eye_btn.set_theme(t)
+        self.header.min_btn.set_theme(t)
         # 时钟开关
         self.clock_btn.set_theme(t)
         # 齿轮与导出/加载图标
@@ -1992,7 +2078,7 @@ class MainWindow(QWidget):
         self.add_page_btn.setVisible(not locked)
         self._sync_friday_face()
         self.scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarAlwaysOff if locked else Qt.ScrollBarAsNeeded,
+            Qt.ScrollBarAlwaysOff if locked else Qt.ScrollBarAlwaysOn,
         )
         for item in list(self._active_items.values()):
             item.set_locked(locked)
@@ -2005,7 +2091,8 @@ class MainWindow(QWidget):
 
     def _header_icon_btns(self):
         """顶部栏右侧图标按钮组(锁定态下随鼠标进出统一显隐)。"""
-        return (self.header.pin_btn, self.header.eye_btn, self.header.lock_btn)
+        return (self.header.pin_btn, self.header.eye_btn,
+                self.header.lock_btn, self.header.min_btn)
 
     # ---- 图钉置顶 ----
     def _apply_topmost_native(self, pinned):
@@ -2021,12 +2108,42 @@ class MainWindow(QWidget):
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
         ))
 
+    def _restore_native_caption_style(self):
+        """补回 WS_CAPTION,让 DWM 播放最小化/还原缩放动画。
+
+        非客户区由 nativeEvent 里的 WM_NCCALCSIZE 压成 0,所以补样式
+        不会画出标题栏,也不占客户区。
+        """
+        if _user32 is None:
+            return
+        hwnd = int(self.winId())
+        style = _user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+        if style & WS_CAPTION == WS_CAPTION:
+            return
+        _user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_CAPTION)
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER = 0x1, 0x2, 0x4
+        SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x10, 0x20
+        _user32.SetWindowPos(
+            hwnd, 0, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER
+            | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+
+    def nativeEvent(self, event_type, message):
+        # 补回的 WS_CAPTION 会带来非客户区,这里整体让给客户区
+        if _user32 is not None and event_type == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == WM_NCCALCSIZE:
+                return True, 0
+        return super().nativeEvent(event_type, message)
+
     def showEvent(self, event):
         """每次窗口(重)显示后按当前置顶设置校正层级。
 
         覆盖最小化还原、隐藏重显等场景,避免状态丢失或残留。
         """
         super().showEvent(event)
+        self._restore_native_caption_style()
         self._apply_topmost_native(self._always_on_top)
         if not self._first_frame_settled:
             self._first_frame_settled = True
@@ -2055,7 +2172,7 @@ class MainWindow(QWidget):
         self.header.pin_btn.set_pinned(pinned)
         if not self._apply_topmost_native(pinned):
             # 非 Windows(或窗口尚未显示):重建窗口标志兼容
-            flags = Qt.FramelessWindowHint
+            flags = BASE_WINDOW_FLAGS
             if pinned:
                 flags |= Qt.WindowStaysOnTopHint
             was_visible = self.isVisible()

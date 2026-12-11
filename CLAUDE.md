@@ -105,6 +105,8 @@ QT_QPA_PLATFORM=offscreen python -m pytest tests/test_gui_smoke.py -v
 - **完成动作的边界**:空任务被点完成时直接删除,不会留下空任务。
 - **圆点不抢焦点**:`TaskItem.dot` 设 `Qt.NoFocus`,点完成时不会触发文本框的 `editingFinished`,避免完成与保存逻辑冲突。
 - **半透明 + 圆角**:窗口 `WA_TranslucentBackground` + 容器 `rgba` 背景,文字保持不透明清晰;圆角外区域透明。
+- **最小化动画**:无边框窗口在 `showEvent` 里补回原生 `WS_CAPTION`(DWM 只给带标题栏样式的窗口
+  播放最小化/还原动画),`nativeEvent` 拦截 `WM_NCCALCSIZE` 把非客户区压成 0,不显示标题栏也不占客户区。
 - **拖动/缩放**:无边框窗口重写鼠标事件,点标题栏空白处拖动;锁定后禁止拖拽缩放。
 
 ## 开发约定
