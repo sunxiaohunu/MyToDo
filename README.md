@@ -2,6 +2,10 @@
 
 基于 [JinmyYang/MyToDo](https://github.com/JinmyYang/MyToDo) 二次开发，JinmyYang 的说明见 [README_JinmyYang.md](README_JinmyYang.md)。
 
+## 下载
+
+本分支的绿色便携版（解压即用）发布在 [Releases](https://github.com/sunxiaohunu/MyToDo/releases/latest)。
+
 ## JinmyYang 版
 
 - 下载地址：https://github.com/JinmyYang/MyToDo/releases/latest
