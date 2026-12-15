@@ -3692,3 +3692,168 @@ def test_paste_beyond_image_limit_warns(app, tmp_path, monkeypatch):
     assert warned
     assert len(store.get(task.id).images) == MAX_IMAGES
     w.close()
+
+
+def _context_menu_labels_and_choose(app, monkeypatch, item, wanted=None):
+    """触发任务行右键菜单,返回全部动作文案;给了 wanted 就选中该项。"""
+    from PySide6.QtGui import QContextMenuEvent
+    from sticky_tasks import task_item as ti
+
+    created = []
+
+    class FakeMenu(ti.QMenu):
+        def exec(self, *args, **kwargs):
+            created.append(self)
+            if wanted is None:
+                return None
+            for action in self.actions():
+                if action.text() == wanted:
+                    return action
+            return None
+
+    monkeypatch.setattr(ti, "QMenu", FakeMenu)
+    item.contextMenuEvent(QContextMenuEvent(
+        QContextMenuEvent.Mouse, QPoint(10, 10), QPoint(10, 10)))
+    app.processEvents()
+    if not created:
+        return []
+    return [a.text() for a in created[-1].actions() if not a.isSeparator()]
+
+
+def test_context_menu_copy_copies_original_text(app, monkeypatch, tmp_path):
+    """右键复制写入条目原文,前后空白也原样保留。"""
+    from sticky_tasks.i18n import t
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("  原始文本  ")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+    QApplication.clipboard().setText("旧内容")
+
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.copy") in labels
+    _context_menu_labels_and_choose(app, monkeypatch, item, t("task.copy"))
+    assert QApplication.clipboard().text() == "  原始文本  "
+    w.close()
+
+
+def test_context_menu_copy_on_link_row_copies_path_only(
+    app, monkeypatch, tmp_path,
+):
+    """链接行复制的是路径原文,不拼关键词;隐藏链接时不显示复制。"""
+    from sticky_tasks.i18n import t
+
+    target = tmp_path / "copy.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    store.set_link_keyword(task.id, "资料")
+    item = w._active_items[task.id]
+    item.refresh_link_keyword()
+    QApplication.clipboard().setText("旧内容")
+
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.copy") in labels
+    _context_menu_labels_and_choose(app, monkeypatch, item, t("task.copy"))
+    assert QApplication.clipboard().text() == str(target)
+
+    task.link_private = True
+    item._sync_open()
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.copy") not in labels
+    w.close()
+
+
+def test_context_menu_copy_hidden_or_empty(app, monkeypatch, tmp_path):
+    """空条目、单条隐私或全局隐私隐藏时都不显示复制。"""
+    from sticky_tasks.i18n import t
+
+    from sticky_tasks.task_item import TaskItem
+
+    store = TaskStore(tmp_path / "tasks.json")
+    empty = store.add("   ")
+    empty_item = TaskItem(empty)
+    labels = _context_menu_labels_and_choose(app, monkeypatch, empty_item)
+    assert t("task.copy") not in labels
+    empty_item.deleteLater()
+
+    normal = store.add("有内容")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    normal_item = w._active_items[normal.id]
+
+    normal_item.task.private = True
+    labels = _context_menu_labels_and_choose(app, monkeypatch, normal_item)
+    assert t("task.copy") not in labels
+    normal_item.task.private = False
+
+    w.set_text_hidden(True)
+    app.processEvents()
+    labels = _context_menu_labels_and_choose(app, monkeypatch, normal_item)
+    assert t("task.copy") not in labels
+    w.set_text_hidden(False)
+    w.close()
+
+
+def test_context_menu_refresh_rechecks_link_validity(
+    app, monkeypatch, tmp_path,
+):
+    """刷新链接重新检查路径存在性:失效退回普通行,恢复后重新成为链接行。"""
+    from sticky_tasks.i18n import t
+
+    target = tmp_path / "refresh.md"
+    target.write_text("x", encoding="utf-8")
+    store, w, task, opened = _path_window(tmp_path, str(target), monkeypatch)
+    store.set_link_keyword(task.id, "资料")
+    item = w._active_items[task.id]
+    item.refresh_link_keyword()
+    QTest.qWait(20)
+    assert item._link_row
+    assert item.keyword.isVisible()
+
+    target.unlink()
+    labels = _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.refresh_link"))
+    assert t("task.refresh_link") in labels
+    assert not item._link_row
+    assert item._open_path is None
+    assert not item.keyword.isVisible()
+    assert store.get(task.id).link_keyword == "资料"   # 关键词数据保留
+
+    target.write_text("y", encoding="utf-8")
+    labels = _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.refresh_link"))
+    assert t("task.refresh_link") in labels
+    QTest.qWait(20)
+    assert item._link_row
+    assert item._open_path == str(target)
+    assert item.keyword.isVisible()
+    w.close()
+
+
+def test_context_menu_refresh_only_for_link_like_text(
+    app, monkeypatch, tmp_path,
+):
+    """刷新入口只给路径/网址形状的行;网址刷新保持链接行,普通文本无此项。"""
+    from sticky_tasks.i18n import t
+
+    store = TaskStore(tmp_path / "tasks.json")
+    url_task = store.add("https://example.com/path")
+    plain = store.add("普通文本")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    url_item = w._active_items[url_task.id]
+    plain_item = w._active_items[plain.id]
+
+    assert url_item._link_row and url_item._open_is_url
+    labels = _context_menu_labels_and_choose(
+        app, monkeypatch, url_item, t("task.refresh_link"))
+    assert t("task.refresh_link") in labels
+    assert url_item._link_row and url_item._open_is_url
+
+    labels = _context_menu_labels_and_choose(app, monkeypatch, plain_item)
+    assert t("task.refresh_link") not in labels
+    w.close()

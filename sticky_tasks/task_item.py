@@ -74,6 +74,16 @@ def open_target(text):
     return None
 
 
+def looks_like_link(text):
+    """文本形状像绝对路径或 http(s) 网址时不要求路径存在,供刷新入口判断。"""
+    candidate = (text or "").strip()
+    if not candidate or "\n" in candidate or "\r" in candidate:
+        return False
+    if _ABS_PATH.match(candidate):
+        return True
+    return web_url_target(candidate) is not None
+
+
 _FOLDER_GLYPHS = {}
 
 
@@ -2221,6 +2231,12 @@ class TaskItem(QWidget):
         act_edit = None
         if not (self._privacy_on and (self.task.text or "").strip()):
             act_edit = menu.addAction(t("task.edit"))
+        act_copy = None
+        if not self._privacy_on and (self.task.text or "").strip():
+            act_copy = menu.addAction(t("task.copy"))
+        act_refresh = None
+        if looks_like_link(self.task.text):
+            act_refresh = menu.addAction(t("task.refresh_link"))
         act_private = None
         act_private_link = None
         if self._link_row:
@@ -2254,6 +2270,10 @@ class TaskItem(QWidget):
         chosen = menu.exec(event.globalPos())
         if act_edit is not None and chosen is act_edit:
             self.start_edit()
+        elif act_copy is not None and chosen is act_copy:
+            QApplication.clipboard().setText(self.task.text or "")
+        elif act_refresh is not None and chosen is act_refresh:
+            self._sync_open()
         elif act_private_link is not None and chosen is act_private_link:
             self._toggle_link_private()
         elif chosen is act_private:
