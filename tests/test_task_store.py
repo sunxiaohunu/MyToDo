@@ -774,6 +774,31 @@ def test_markdown_keyword_only_splits_before_absolute_paths(tmp_path):
     assert "- [ ] 买牛奶" in export_markdown(store)
 
 
+def test_detail_page_flag_defaults_off_and_persists(tmp_path):
+    """详情页标记默认关闭,显式开启/关闭都会落盘,旧数据加载后仍为关闭。"""
+    path = tmp_path / "tasks.json"
+    store = TaskStore(path)
+    task = store.add("第一行\n第二行")
+    assert task.detail_page is False
+
+    store.set_detail_page(task.id, True)
+    reloaded = TaskStore(path).get(task.id)
+    assert reloaded.detail_page is True
+    assert reloaded.to_dict()["detail_page"] is True
+    assert reloaded.text == "第一行\n第二行"
+
+    store.set_detail_page(task.id, False)
+    assert TaskStore(path).get(task.id).detail_page is False
+
+    path.write_text(
+        json.dumps({"pages": ["p1"], "current_page": "p1", "tasks": [
+            {"id": "old", "text": "旧任务", "page_id": "p1"},
+        ]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert TaskStore(path).get("old").detail_page is False
+
+
 def test_markdown_roundtrip_keeps_keyword_before_web_url(tmp_path):
     """网址链接行带关键词时同样导出 "关键词 | 网址",导入后还原。"""
     from sticky_tasks.markdown_io import export_markdown, tasks_from_markdown

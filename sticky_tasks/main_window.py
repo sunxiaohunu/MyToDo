@@ -49,6 +49,7 @@ from .app_paths import SETTINGS_FILE
 from .app_settings import AppSettings, Theme
 from .settings_dialog import SettingsWindow
 from .history_window import HistoryWindow
+from .detail_window import DetailWindow
 from .markdown_io import (
     export_markdown as build_markdown,
     markdown_pages,
@@ -662,6 +663,7 @@ class MainWindow(QWidget):
         self.theme = self.settings.to_theme()
         self._drag_pos = None
         self._active_items = {}  # task_id -> TaskItem
+        self._detail_wins = {}   # task_id -> DetailWindow(显式详情页)
         self._locked = False
         self._always_on_top = self.settings.always_on_top  # 置顶态,showEvent 里原生应用
         self._text_hidden = False  # 隐私模式(不持久化,启动默认显示)
@@ -1056,6 +1058,8 @@ class MainWindow(QWidget):
         item.keyword_changed.connect(self.on_link_keyword_changed)
         item.private_changed.connect(self.on_private_changed)
         item.link_private_changed.connect(self.on_link_private_changed)
+        item.detail_requested.connect(self.open_task_detail)
+        item.detail_changed.connect(self.on_detail_changed)
         item.image_pasted.connect(self.on_task_image_pasted)
         item.image_open.connect(self.on_task_image_open)
         item.image_remove.connect(self.on_task_image_removed)
@@ -1099,6 +1103,9 @@ class MainWindow(QWidget):
                 self.list_layout.removeWidget(item)
                 item.deleteLater()
                 layout_dirty = True
+        for tid in list(self._detail_wins):
+            if tid not in ids:
+                self._close_detail_window(tid)
 
         for index, task in enumerate(tasks):
             item = self._active_items[task.id]
@@ -1186,12 +1193,66 @@ class MainWindow(QWidget):
         self.store.set_starred(task_id, starred)
 
     def on_private_changed(self, task_id, private):
-        """单条隐私切换后落盘;行内已自行切到遮罩态。"""
+        """单条隐私切换后落盘;行内已自行切到遮罩态。行切到隐藏时关掉详情窗。"""
         self.store.set_private(task_id, private)
+        if private:
+            self._close_detail_window(task_id)
 
     def on_link_private_changed(self, task_id, link_private):
         """链接隐私切换后落盘;行内已自行收起或恢复打开入口。"""
         self.store.set_link_private(task_id, link_private)
+
+    def on_detail_changed(self, task_id, detail_page):
+        """右键设为/取消详情页后持久化;取消时一并关掉打开的详情窗口。"""
+        self.store.set_detail_page(task_id, detail_page)
+        if not detail_page:
+            self._close_detail_window(task_id)
+
+    def on_detail_text_saved(self, task_id, text):
+        """详情窗口自动保存:同步数据层与列表行的首行摘要。"""
+        task = self.store.get(task_id)
+        if task is None or task.text == text:
+            return
+        self.store.update_text(task_id, text)
+        item = self._active_items.get(task_id)
+        if item is not None:
+            item.set_task_text(text)
+
+    def open_task_detail(self, task_id):
+        """打开任务的独立详情编辑窗口;已有窗口则前置激活。"""
+        task = self.store.get(task_id)
+        if task is None or not task.detail_page:
+            return
+        if self._text_hidden or task.private:
+            return
+        win = self._detail_wins.get(task_id)
+        if win is not None:
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            return
+        win = DetailWindow(
+            task_id, task.text, self.theme,
+            read_only=self._locked, parent=self,
+        )
+        win.text_saved.connect(self.on_detail_text_saved)
+        win.closed.connect(self._on_detail_closed)
+        self._detail_wins[task_id] = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_detail_closed(self, task_id):
+        self._detail_wins.pop(task_id, None)
+
+    def _close_detail_window(self, task_id):
+        win = self._detail_wins.pop(task_id, None)
+        if win is not None:
+            win.close()
+
+    def _close_all_detail_windows(self):
+        for task_id in list(self._detail_wins):
+            self._close_detail_window(task_id)
 
     def on_link_keyword_changed(self, task_id, keyword):
         """关键词就地编辑提交后持久化;输入框由行内自己收起。"""
@@ -1990,6 +2051,7 @@ class MainWindow(QWidget):
         win.activateWindow()
 
     def _reload_task_views(self):
+        self._close_all_detail_windows()
         for item in self._active_items.values():
             self.list_layout.removeWidget(item)
             item.deleteLater()
@@ -2057,6 +2119,9 @@ class MainWindow(QWidget):
         # 任务项
         for item in self._active_items.values():
             item.set_theme(t)
+        # 详情窗口
+        for win in list(self._detail_wins.values()):
+            win.set_theme(t)
         # 主题变了,羽化缓存失效
         self._fade_pixmap = None
         self._fade_key = None
@@ -2082,6 +2147,8 @@ class MainWindow(QWidget):
         )
         for item in list(self._active_items.values()):
             item.set_locked(locked)
+        for win in list(self._detail_wins.values()):
+            win.set_read_only(locked)
 
     def unlock(self):
         self.set_locked(False)
@@ -2186,7 +2253,7 @@ class MainWindow(QWidget):
 
     # ---- 隐藏任务文本(隐私模式) ----
     def set_text_hidden(self, hidden):
-        """全视图同步掩码:主列表与历史窗口。"""
+        """全视图同步掩码:主列表、历史窗口与详情窗口。"""
         self._text_hidden = hidden
         self.header.eye_btn.set_hidden(hidden)
         for item in self._active_items.values():
@@ -2194,6 +2261,8 @@ class MainWindow(QWidget):
         win = getattr(self, "_history_win", None)
         if win is not None:
             win.set_text_hidden(hidden)
+        if hidden:
+            self._close_all_detail_windows()
 
     def toggle_text_hidden(self):
         self.set_text_hidden(not self._text_hidden)
@@ -2288,6 +2357,7 @@ class MainWindow(QWidget):
         history_win = getattr(self, "_history_win", None)
         if history_win is not None:
             history_win.close()
+        self._close_all_detail_windows()
         self._snapshot_geometry()
         self._settings_dirty = True
         self._flush_settings_save()

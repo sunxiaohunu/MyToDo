@@ -3857,3 +3857,338 @@ def test_context_menu_refresh_only_for_link_like_text(
     labels = _context_menu_labels_and_choose(app, monkeypatch, plain_item)
     assert t("task.refresh_link") not in labels
     w.close()
+
+
+def _detail_shown_text(item):
+    return item.label.text().replace("\u200b", "")
+
+
+def test_detail_page_menu_toggles_summary_without_affecting_normal_rows(
+    app, monkeypatch, tmp_path,
+):
+    """默认不标记;显式设为详情页后列表只显示首行摘要,取消后恢复多行。"""
+    from sticky_tasks.i18n import t
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("第一行\n第二行")
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+
+    assert _detail_shown_text(item) == "第一行\n第二行"
+    QTest.mouseClick(
+        item.label, Qt.LeftButton,
+        pos=QPoint(2, item.label.height() // 2))
+    app.processEvents()
+    assert task.id not in w._detail_wins
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.detail_set") in labels
+    assert t("task.detail_unset") not in labels
+    _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.detail_set"))
+    QTest.qWait(20)
+    assert store.get(task.id).detail_page is True
+    assert _detail_shown_text(item) == "第一行 …"
+    assert TaskStore(tmp_path / "tasks.json").get(task.id).detail_page is True
+
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.detail_unset") in labels
+    _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.detail_unset"))
+    QTest.qWait(20)
+    assert store.get(task.id).detail_page is False
+    assert _detail_shown_text(item) == "第一行\n第二行"
+    w.close()
+
+
+def test_detail_page_click_and_edit_open_window_autosaves(
+    app, monkeypatch, tmp_path,
+):
+    """详情行点击/右键编辑打开独立窗口,修改自动保存并刷新首行摘要。"""
+    from sticky_tasks.detail_window import DetailWindow
+    from sticky_tasks.i18n import t
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文一\n正文二")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+    assert _detail_shown_text(item) == "标题 …"
+
+    _context_menu_labels_and_choose(app, monkeypatch, item, t("task.edit"))
+    app.processEvents()
+    assert task.id in w._detail_wins
+    assert item.stack.currentIndex() == item._LABEL_PAGE
+    win = w._detail_wins[task.id]
+    assert isinstance(win, DetailWindow)
+    assert win.edit.toPlainText() == "标题\n正文一\n正文二"
+    assert not win.edit.isReadOnly()
+
+    win.edit.setPlainText("新标题\n新正文")
+    win.save_now()
+    app.processEvents()
+    assert store.get(task.id).text == "新标题\n新正文"
+    assert item.task.text == "新标题\n新正文"
+    assert _detail_shown_text(item) == "新标题 …"
+    assert (
+        TaskStore(tmp_path / "tasks.json").get(task.id).text
+        == "新标题\n新正文"
+    )
+
+    QTest.mouseClick(
+        item.label, Qt.LeftButton,
+        pos=QPoint(2, item.label.height() // 2))
+    app.processEvents()
+    assert w._detail_wins[task.id] is win
+
+    win.close()
+    app.processEvents()
+    assert task.id not in w._detail_wins
+
+    w.open_task_detail(task.id)
+    app.processEvents()
+    assert task.id in w._detail_wins
+    _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.detail_unset"))
+    app.processEvents()
+    assert task.id not in w._detail_wins
+    assert store.get(task.id).detail_page is False
+    assert _detail_shown_text(item) == "新标题\n新正文"
+    w.close()
+
+
+def test_detail_page_privacy_and_lock_guards(app, tmp_path):
+    """隐私态不显示/不打开详情,切换隐私自动关窗;锁定时详情只读。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("秘密\n第二行")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+    assert _detail_shown_text(item) == "秘密 …"
+
+    item._toggle_private()
+    app.processEvents()
+    assert item.label.text() == "•••"
+    QTest.mouseClick(
+        item.label, Qt.LeftButton,
+        pos=QPoint(2, item.label.height() // 2))
+    app.processEvents()
+    assert task.id not in w._detail_wins
+
+    item._toggle_private()
+    app.processEvents()
+    assert _detail_shown_text(item) == "秘密 …"
+    w.open_task_detail(task.id)
+    app.processEvents()
+    assert task.id in w._detail_wins
+    item._toggle_private()
+    app.processEvents()
+    assert task.id not in w._detail_wins
+
+    item._toggle_private()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    assert task.id in w._detail_wins
+    w.set_text_hidden(True)
+    app.processEvents()
+    assert task.id not in w._detail_wins
+    assert item.label.text() == "•••"
+    w.set_text_hidden(False)
+    app.processEvents()
+
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+    assert not win.edit.isReadOnly()
+    w.set_locked(True)
+    app.processEvents()
+    assert win.edit.isReadOnly()
+    win.close()
+    app.processEvents()
+    QTest.mouseClick(
+        item.label, Qt.LeftButton,
+        pos=QPoint(2, item.label.height() // 2))
+    app.processEvents()
+    assert task.id not in w._detail_wins
+    w.set_locked(False)
+    app.processEvents()
+    w.close()
+
+
+def test_detail_page_takes_priority_over_link_row(
+    app, monkeypatch, tmp_path,
+):
+    """设为详情页的链接文本先按详情展示,不显示链接入口/刷新;取消后恢复。"""
+    from sticky_tasks.i18n import t
+
+    target = tmp_path / "detail.md"
+    target.write_text("x", encoding="utf-8")
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add(str(target))
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+
+    assert item._link_row is False
+    assert item._open_path is None
+    assert not item.open_btn.isVisible()
+    labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+    assert t("task.refresh_link") not in labels
+    assert t("task.detail_unset") in labels
+
+    QTest.mouseClick(
+        item.label, Qt.LeftButton,
+        pos=QPoint(2, item.label.height() // 2))
+    app.processEvents()
+    assert task.id in w._detail_wins
+
+    _context_menu_labels_and_choose(
+        app, monkeypatch, item, t("task.detail_unset"))
+    app.processEvents()
+    assert task.id not in w._detail_wins
+    assert item._link_row is True
+    assert item._open_path == str(target)
+    assert item.open_btn.isVisible()
+    w.close()
+
+
+def test_detail_window_translucent_card_without_heading(app, tmp_path):
+    """详情窗与主界面同透明度圆角卡片,无“任务详情”抬头。"""
+    from PySide6.QtWidgets import QLabel
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+    assert win.testAttribute(Qt.WA_TranslucentBackground)
+    assert win.windowFlags() & Qt.FramelessWindowHint
+    assert win.findChild(QLabel, "detailTitle") is None
+    bg = w.theme.bg_color
+    card_color = (
+        f"rgba({bg.red()}, {bg.green()}, {bg.blue()}, {w.theme.bg_opacity})"
+    )
+    assert card_color in win.styleSheet()
+    assert "QFrame#detailCard" in win.styleSheet()
+    assert "border: 1px solid rgba(" in win.styleSheet()
+    w.close()
+
+
+def test_detail_window_text_starts_near_top_with_floating_close(
+    app, tmp_path,
+):
+    """详情正文贴近卡片顶部,关闭按钮悬浮在右上角且不压住文本区。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+    card = win.card
+    btn = win.close_btn
+    viewport = win.edit.viewport()
+
+    assert btn.parent() is card
+    assert win.edit.mapTo(card, QPoint(0, 0)).y() <= 12
+    viewport_right = viewport.mapTo(card, QPoint(viewport.width(), 0)).x()
+    assert viewport_right <= btn.x()
+    assert btn.x() == card.width() - 16 - btn.width()
+
+    win.resize(340, 260)
+    app.processEvents()
+    assert btn.x() == card.width() - 16 - btn.width()
+    assert btn.y() == 6
+    win.close()
+    w.close()
+
+
+def test_detail_window_drag_blank_editor_area_moves_window(app, tmp_path):
+    """详情编辑框空白处可拖动窗口,正文区域仍交给文本编辑。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+    win.move(120, 120)
+    app.processEvents()
+
+    viewport = win.edit.viewport()
+    last_block = win.edit.document().lastBlock()
+    last_geo = win.edit.blockBoundingGeometry(last_block).translated(
+        win.edit.contentOffset())
+    blank_local = QPoint(60, int(last_geo.bottom()) + 40)
+    assert blank_local.y() < viewport.height()
+
+    first_block = win.edit.document().firstBlock()
+    first_geo = win.edit.blockBoundingGeometry(first_block).translated(
+        win.edit.contentOffset())
+    text_rect = first_block.layout().lineAt(0).naturalTextRect().translated(
+        first_geo.topLeft())
+    text_local = text_rect.center().toPoint()
+
+    def send(kind, local, global_pos, button, buttons):
+        QApplication.sendEvent(
+            viewport,
+            QMouseEvent(
+                kind, QPointF(local), QPointF(global_pos),
+                button, buttons, Qt.NoModifier,
+            ),
+        )
+
+    def drag(start_local, delta):
+        start_global = viewport.mapToGlobal(start_local)
+        end_global = start_global + delta
+        send(
+            QEvent.MouseButtonPress, start_local, start_global,
+            Qt.LeftButton, Qt.LeftButton,
+        )
+        send(
+            QEvent.MouseMove, viewport.mapFromGlobal(end_global),
+            end_global, Qt.NoButton, Qt.LeftButton,
+        )
+        send(
+            QEvent.MouseButtonRelease, viewport.mapFromGlobal(end_global),
+            end_global, Qt.LeftButton, Qt.NoButton,
+        )
+        app.processEvents()
+
+    start_pos = win.frameGeometry().topLeft()
+    drag(blank_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == start_pos + QPoint(40, 30)
+
+    before_right_drag = win.frameGeometry().topLeft()
+    right_local = QPoint(
+        int((text_rect.right() + viewport.width()) / 2),
+        text_rect.center().toPoint().y(),
+    )
+    drag(right_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == before_right_drag
+
+    before_text_drag = win.frameGeometry().topLeft()
+    drag(text_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == before_text_drag
+    assert win.edit.toPlainText() == "标题\n正文"
+    win.close()
+    w.close()

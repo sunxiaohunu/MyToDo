@@ -98,6 +98,8 @@ _TRANSLATIONS = {
         "task.edit": "编辑",
         "task.copy": "复制",
         "task.refresh_link": "刷新",
+        "task.detail_set": "设为详情页",
+        "task.detail_unset": "取消详情页",
         "task.delete": "删除",
         "task.add_subtask": "新建子项",
         "task.star": "标为星标",
@@ -119,6 +121,9 @@ _TRANSLATIONS = {
         "task.remove_image_all": "移除全部截图",
         "task.image_save_failed": "截图保存失败，请重试。",
         "task.image_limit": "每个任务最多保存 {limit} 张截图。",
+        # ---- 详情页 ----
+        "detail.title": "任务详情",
+        "detail.hint": "修改自动保存",
         # ---- 设置窗口 ----
         "settings.title": "设置",
         "settings.presets": "预设",
@@ -199,6 +204,8 @@ _TRANSLATIONS = {
         "task.edit": "Edit",
         "task.copy": "Copy",
         "task.refresh_link": "Refresh",
+        "task.detail_set": "Set as detail page",
+        "task.detail_unset": "Remove detail page",
         "task.delete": "Delete",
         "task.add_subtask": "Add subtask",
         "task.star": "Star task",
@@ -220,6 +227,9 @@ _TRANSLATIONS = {
         "task.remove_image_all": "Remove all screenshots",
         "task.image_save_failed": "Couldn't save the screenshot. Please try again.",
         "task.image_limit": "Up to {limit} screenshots per task.",
+        # ---- Detail page ----
+        "detail.title": "Task details",
+        "detail.hint": "Changes save automatically",
         # ---- Settings window ----
         "settings.title": "Settings",
         "settings.presets": "Presets",

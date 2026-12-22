@@ -53,7 +53,7 @@ class Task:
         deleted=False, deleted_at=None, parent_id=None, collapsed=False,
         page_id=None, starred=False, attention=False,
         link_keyword="", private=False, link_private=False,
-        images=None, image="",
+        images=None, image="", detail_page=False,
     ):
         self.id = id
         self.text = text
@@ -70,6 +70,7 @@ class Task:
         self.link_keyword = link_keyword or ""  # 链接行的自定义关键词(仅展示)
         self.private = bool(private)         # 单条隐私:内容以掩码展示,不影响其他任务
         self.link_private = bool(link_private)  # 链接隐私:只收起链接入口,文字照常展示
+        self.detail_page = bool(detail_page)   # 显式详情页:列表只显示首行摘要
         self.images = list(images or [])     # 截图相对路径列表,按粘贴顺序
         if not self.images and image:
             self.images = [image]            # 旧版单图字段迁移成一项
@@ -91,6 +92,7 @@ class Task:
             "link_keyword": self.link_keyword,
             "private": self.private,
             "link_private": self.link_private,
+            "detail_page": self.detail_page,
             "images": list(self.images),
         }
 
@@ -118,6 +120,7 @@ class Task:
             link_keyword=d.get("link_keyword") or "",
             private=d.get("private", False),
             link_private=d.get("link_private", False),
+            detail_page=d.get("detail_page", False),
             images=images,
         )
 
@@ -552,6 +555,14 @@ class TaskStore:
         if t is None:
             return
         t.link_private = bool(link_private)
+        self.save()
+
+    def set_detail_page(self, task_id, detail_page):
+        """显式设置/取消详情页;默认关闭,不影响普通行的渲染与编辑。"""
+        t = self.get(task_id)
+        if t is None:
+            return
+        t.detail_page = bool(detail_page)
         self.save()
 
     # ---- 截图 ----

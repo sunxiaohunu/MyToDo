@@ -920,6 +920,8 @@ class TaskItem(QWidget):
     keyword_changed = Signal(str, str)
     private_changed = Signal(str, bool)
     link_private_changed = Signal(str, bool)
+    detail_requested = Signal(str)
+    detail_changed = Signal(str, bool)
     image_pasted = Signal(str, bytes)
     image_open = Signal(str)
     image_remove = Signal(str, str)
@@ -1141,11 +1143,34 @@ class TaskItem(QWidget):
             return True
         return bool((self.task.link_keyword or "").strip())
 
+    def _summary_text(self):
+        """详情页在列表中的摘要:首行(跳过空行),后面还有内容时加省略号。"""
+        lines = (self.task.text or "").splitlines()
+        first_index = None
+        for index, line in enumerate(lines):
+            if line.strip():
+                first_index = index
+                break
+        if first_index is None:
+            return ""
+        first = lines[first_index].strip()
+        if any(line.strip() for line in lines[first_index + 1:]):
+            return first + " …"
+        return first
+
     def _display_text(self):
-        """展示层文本:隐藏态用固定掩码,否则原文+断行零宽空格。"""
+        """展示层文本:隐藏态用固定掩码;详情页只显示首行摘要。"""
         if self._content_hidden:
             return TEXT_MASK
+        if getattr(self.task, "detail_page", False):
+            return wrap_for_label(self._summary_text())
         return wrap_for_label(self.task.text or "")
+
+    def set_task_text(self, text):
+        """详情窗口保存正文后同步到行内展示。"""
+        self.task.text = text or ""
+        self.label.setText(self._display_text())
+        self._sync_open()
 
     def set_text_hidden(self, hidden):
         self._text_hidden = hidden
@@ -1263,10 +1288,13 @@ class TaskItem(QWidget):
     def _sync_open(self):
         """任务整条文本是本机路径或 http(s) 网址时,行尾给出打开符号。
 
-        隐私模式只展示掩码,不暴露目标,也不给入口;锁定态只读编辑,
-        但打开不改变任务,仍可点击。
+        详情页优先展示多行正文,不再按链接行处理;隐私模式只展示掩码,
+        不暴露目标,也不给入口;锁定态只读编辑,但打开不改变任务,仍可点击。
         """
-        resolved = open_target(self.task.text)
+        resolved = (
+            None if getattr(self.task, "detail_page", False)
+            else open_target(self.task.text)
+        )
         target = resolved[0] if resolved else None
         # 隐私只挡住打开入口(文字/符号/关键词);圆点的小旗子表示"这行能
         # 打开",不随隐私开关变化
@@ -1382,6 +1410,14 @@ class TaskItem(QWidget):
         self._sync_image()
         self._schedule_fit_height()
 
+    def _toggle_detail_page(self):
+        """显式切换详情页标记:列表只改展示,正文仍在原任务里。"""
+        if self._locked:
+            return
+        self.task.detail_page = not bool(self.task.detail_page)
+        self._sync_open()
+        self.detail_changed.emit(self.task.id, self.task.detail_page)
+
     def _toggle_private(self):
         """切换单条隐私:只影响本行展示,与全局隐私互不覆盖。"""
         self.task.private = not bool(self.task.private)
@@ -1453,10 +1489,18 @@ class TaskItem(QWidget):
         if clear is not None and chosen is clear:
             self.image_remove.emit(self.task.id, "")
 
+    def _default_label_cursor(self):
+        if self._locked:
+            return Qt.ArrowCursor
+        if getattr(self.task, "detail_page", False):
+            return Qt.PointingHandCursor
+        return Qt.IBeamCursor
+
     def _apply_link_label(self):
         """链接行单行展示,超宽时由 _fit_label_height 做中部省略;
         链接行不弹悬停提示,其它行照旧任意字符换行。"""
         self.label.setToolTip("")
+        self.label.setCursor(QCursor(self._default_label_cursor()))
         if self._open_path:
             self.label.setWordWrap(False)
             # 先在设置完整路径前切到 Ignored:否则单行标签的 sizeHint 会
@@ -1746,6 +1790,9 @@ class TaskItem(QWidget):
             return
         if self._privacy_on and (self.task.text or "").strip():
             return
+        if getattr(self.task, "detail_page", False):
+            self.detail_requested.emit(self.task.id)
+            return
         if self._dragging:
             self._finish_drag_gesture()
         else:
@@ -1882,8 +1929,11 @@ class TaskItem(QWidget):
             # 上面的 max 上限决定。
             self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         elif self._level == 0:
+            natural_text = (
+                TEXT_MASK if self._content_hidden else self._summary_text()
+            ) if getattr(self.task, "detail_page", False) else self.task.text
             natural = (
-                self.label.fontMetrics().horizontalAdvance(self.task.text) + 4
+                self.label.fontMetrics().horizontalAdvance(natural_text) + 4
             )
             # 用上限而不是 setFixedWidth:固定宽度会给整行一个硬下限,
             # 窗口收窄时长文本不能再重新换行。上限 + Preferred 让布局
@@ -2079,8 +2129,17 @@ class TaskItem(QWidget):
                 self._link_hover_leave()
                 return False
             if et == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-                if self._press_global_pos is not None or self._dragging:
+                was_press = self._press_global_pos is not None
+                was_dragging = self._dragging
+                if was_press or was_dragging:
                     self._finish_drag_gesture()
+                    if (
+                        was_press
+                        and not was_dragging
+                        and getattr(self.task, "detail_page", False)
+                        and not self._content_hidden
+                    ):
+                        self.detail_requested.emit(self.task.id)
                     return True
         if obj is getattr(self, "keyword", None):
             et = event.type()
@@ -2146,7 +2205,7 @@ class TaskItem(QWidget):
         hint = bool(self._open_path) and ctrl
         label_shape = (
             Qt.PointingHandCursor if hint
-            else (Qt.ArrowCursor if self._locked else Qt.IBeamCursor)
+            else self._default_label_cursor()
         )
         if self.label.cursor().shape() != label_shape:
             self.label.setCursor(QCursor(label_shape))
@@ -2212,7 +2271,7 @@ class TaskItem(QWidget):
         self._dragging = False
         self._cancel_drag_gesture()
         self.handle.set_dragging(False)
-        self.label.setCursor(QCursor(Qt.ArrowCursor if self._locked else Qt.IBeamCursor))
+        self.label.setCursor(QCursor(self._default_label_cursor()))
         self.update()
         if was_dragging:
             self.drag_finished.emit(self.task.id)
@@ -2235,8 +2294,15 @@ class TaskItem(QWidget):
         if not self._privacy_on and (self.task.text or "").strip():
             act_copy = menu.addAction(t("task.copy"))
         act_refresh = None
-        if looks_like_link(self.task.text):
+        if (
+            not getattr(self.task, "detail_page", False)
+            and looks_like_link(self.task.text)
+        ):
             act_refresh = menu.addAction(t("task.refresh_link"))
+        act_detail = menu.addAction(
+            t("task.detail_unset") if self.task.detail_page
+            else t("task.detail_set")
+        )
         act_private = None
         act_private_link = None
         if self._link_row:
@@ -2274,6 +2340,8 @@ class TaskItem(QWidget):
             QApplication.clipboard().setText(self.task.text or "")
         elif act_refresh is not None and chosen is act_refresh:
             self._sync_open()
+        elif act_detail is not None and chosen is act_detail:
+            self._toggle_detail_page()
         elif act_private_link is not None and chosen is act_private_link:
             self._toggle_link_private()
         elif chosen is act_private:
@@ -2300,7 +2368,7 @@ class TaskItem(QWidget):
         self._sync_plus()
         self._sync_star()
         self._sync_chev()
-        self.label.setCursor(QCursor(Qt.ArrowCursor if locked else Qt.IBeamCursor))
+        self.label.setCursor(QCursor(self._default_label_cursor()))
         if locked and self.stack.currentIndex() == self._EDIT_PAGE:
             self._on_editing_finished()  # 提交而非丢弃已输入的文本
         if locked and self._keyword_editing:
