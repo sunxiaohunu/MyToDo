@@ -1,17 +1,36 @@
 """任务详情窗口:显式标记为详情页的多行文本,独立非模态编辑。"""
 
+import sys
+
+if sys.platform == "win32":
+    import ctypes
+    _user32 = ctypes.WinDLL("user32")
+    _user32.SetWindowPos.restype = ctypes.c_int
+    _user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    ]
+else:
+    _user32 = None
+
 from PySide6.QtCore import Qt, Signal, QTimer, QEvent
-from PySide6.QtGui import QFont, QCursor
+from PySide6.QtGui import QFont, QCursor, QTextCursor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit, QFrame,
-    QPushButton, QApplication,
+    QPushButton, QAbstractButton, QApplication,
 )
 
 from .i18n import t
+from .pin_button import PinButton
 
-EDGE = 6
-CORNER = 14
+EDGE = 12
+CORNER = 24
 MIN_W, MIN_H = 300, 220
+BASE_DETAIL_FLAGS = (
+    Qt.Window | Qt.FramelessWindowHint
+    | Qt.WindowMinimizeButtonHint | Qt.WindowSystemMenuHint
+)
 
 
 def build_detail_qss(theme):
@@ -25,6 +44,7 @@ def build_detail_qss(theme):
     ico = theme.icon_color
     ico_h = theme.icon_hover_color
     hl = theme.highlight_color
+    sep = theme.sep_color
     edge = (
         "rgba(255, 255, 255, 36)" if theme.is_dark
         else "rgba(0, 0, 0, 32)"
@@ -37,6 +57,10 @@ QFrame#detailCard {{
     background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, {op});
     border: 1px solid {edge};
     border-radius: 8px;
+}}
+QFrame#detailSep {{
+    background: rgba({sep.red()}, {sep.green()}, {sep.blue()}, {sep.alpha()});
+    border: none;
 }}
 QLabel#detailHint {{
     color: {theme.fixed_footer_color.name()};
@@ -62,7 +86,7 @@ QPlainTextEdit#detailEdit {{
     color: {txt.name()};
     font-size: {theme.font_size}px;
     font-family: "{theme.font_family}";
-    padding: 2px 28px 2px 0px;
+    padding: 2px 60px 2px 0px;
     selection-background-color: rgba({acc.red()},{acc.green()},{acc.blue()},110);
 }}
 QScrollBar:vertical {{
@@ -101,19 +125,19 @@ class DetailWindow(QWidget):
         self._last_saved = text or ""
         self._dirty = False
         self._loading = True
-        self._drag_pos = None
+        self._read_only = bool(read_only)
+        self._editing = False
         self._resize_dir = None
         self._resize_start_geo = None
         self._resize_origin = None
-        self._blank_press_global = None
-        self._blank_drag_offset = None
-        self._blank_dragging = False
+        self._header_press_global = None
+        self._header_drag_offset = None
+        self._header_dragging = False
         self._cursor_overriding = False
+        self._always_on_top = False
+        self._main_active = False
         self.setWindowTitle(t("detail.title"))
-        self.setWindowFlags(
-            Qt.Window | Qt.FramelessWindowHint
-            | Qt.WindowMinimizeButtonHint | Qt.WindowSystemMenuHint
-        )
+        self.setWindowFlags(BASE_DETAIL_FLAGS)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
@@ -129,8 +153,18 @@ class DetailWindow(QWidget):
         outer.addWidget(self.card)
 
         root = QVBoxLayout(self.card)
-        root.setContentsMargins(14, 8, 14, 10)
-        root.setSpacing(4)
+        root.setContentsMargins(14, 4, 14, 10)
+        root.setSpacing(2)
+
+        self.drag_bar = QWidget()
+        self.drag_bar.setObjectName("detailDragBar")
+        self.drag_bar.setFixedHeight(28)
+        root.addWidget(self.drag_bar)
+
+        self.sep = QFrame()
+        self.sep.setObjectName("detailSep")
+        self.sep.setFixedHeight(1)
+        root.addWidget(self.sep)
 
         self.edit = QPlainTextEdit()
         self.edit.setObjectName("detailEdit")
@@ -138,29 +172,40 @@ class DetailWindow(QWidget):
         self.edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.edit.setFrameShape(QFrame.NoFrame)
         self.edit.setPlainText(self._last_saved)
-        self.edit.setReadOnly(bool(read_only))
+        cursor = self.edit.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.edit.setTextCursor(cursor)
+        self.edit.setReadOnly(True)
+        self.edit.setCursorWidth(0)
+        self.edit.setFocusPolicy(Qt.ClickFocus)
         self.edit.textChanged.connect(self._on_text_changed)
-        self.edit.viewport().installEventFilter(self)
         root.addWidget(self.edit, 1)
 
         hint_row = QHBoxLayout()
         hint_row.setContentsMargins(0, 0, 0, 0)
         hint_row.setSpacing(0)
         hint_row.addStretch(1)
-        self.hint = QLabel(t("detail.hint"))
+        self.hint = QLabel(t("detail.hint_view"))
         self.hint.setObjectName("detailHint")
         self.hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         hint_row.addWidget(self.hint)
         root.addLayout(hint_row)
 
-        self.close_btn = QPushButton("×", self.card)
+        self.close_btn = QPushButton("×", self.drag_bar)
         self.close_btn.setObjectName("detailClose")
-        self.close_btn.setFixedSize(24, 24)
+        self.close_btn.setFixedSize(28, 28)
         self.close_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.close_btn.setFocusPolicy(Qt.NoFocus)
         self.close_btn.clicked.connect(self.close)
-        self.card.installEventFilter(self)
-        self._place_close_btn()
+        self.pin_btn = PinButton(
+            parent=self.drag_bar, hover_feedback=True,
+        )
+        self.pin_btn.setObjectName("detailPin")
+        self.pin_btn.setFixedSize(28, 28)
+        self.pin_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.pin_btn.toggled.connect(self.set_always_on_top)
+        self._watch_widget(self.card)
+        self._place_overlay_btns()
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -188,16 +233,92 @@ class DetailWindow(QWidget):
         self._last_saved = text
         self.text_saved.emit(self.task_id, text)
 
+    def set_editing(self, editing, cursor=None):
+        """切换阅读态/编辑态;退出编辑时立即保存并恢复无光标只读。"""
+        editing = bool(editing) and not self._read_only
+        if editing == self._editing:
+            if editing and cursor is not None:
+                self.edit.setTextCursor(cursor)
+            return
+        self._editing = editing
+        if editing:
+            self.edit.setReadOnly(False)
+            self.edit.setCursorWidth(1)
+            if cursor is None:
+                cursor = self.edit.textCursor()
+                cursor.movePosition(QTextCursor.End)
+            self.edit.setTextCursor(cursor)
+            self.edit.setFocus(Qt.OtherFocusReason)
+        else:
+            self.save_now()
+            self.edit.setReadOnly(True)
+            self.edit.setCursorWidth(0)
+            self.edit.clearFocus()
+        self.hint.setText(t("detail.hint") if editing else t("detail.hint_view"))
+
     def set_read_only(self, read_only):
-        self.edit.setReadOnly(bool(read_only))
+        """锁定/隐私模式下禁止编辑并强制留在阅读态。"""
+        self._read_only = bool(read_only)
+        if self._read_only:
+            if self._editing:
+                self.set_editing(False)
+            else:
+                self.edit.setReadOnly(True)
+                self.edit.setCursorWidth(0)
+                self.edit.clearFocus()
 
     def set_theme(self, theme):
         self._theme = theme
         self.setStyleSheet(build_detail_qss(theme))
         self.setFont(QFont(theme.font_family, 10))
+        self.pin_btn.set_theme(theme)
+
+    def _apply_topmost_native(self, pinned):
+        if _user32 is None or not self.isVisible():
+            return False
+        HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+        return bool(_user32.SetWindowPos(
+            int(self.winId()),
+            HWND_TOPMOST if pinned else HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        ))
+
+    def set_always_on_top(self, pinned):
+        """切换详情窗置顶;Windows 走原生 SetWindowPos,其余平台重建标志。"""
+        self._always_on_top = bool(pinned)
+        self.pin_btn.set_pinned(self._always_on_top)
+        self._sync_topmost()
+
+    def _sync_topmost(self):
+        pinned = self._always_on_top and not self._main_active
+        if not self._apply_topmost_native(pinned):
+            flags = BASE_DETAIL_FLAGS
+            if pinned:
+                flags |= Qt.WindowStaysOnTopHint
+            if self.windowFlags() == flags:
+                return
+            was_visible = self.isVisible()
+            geo = self.geometry()
+            self.setWindowFlags(flags)
+            self.setGeometry(geo)
+            if was_visible:
+                self.show()
+
+    def set_main_active(self, active):
+        """主窗激活期间让位:置顶详情窗临时降级,主窗失焦后再恢复。"""
+        active = bool(active)
+        if self._main_active == active:
+            return
+        self._main_active = active
+        if self._always_on_top:
+            self._sync_topmost()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._apply_topmost_native(
+            self._always_on_top and not self._main_active)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
@@ -262,75 +383,109 @@ class DetailWindow(QWidget):
             return Qt.SizeBDiagCursor
         return Qt.ArrowCursor
 
-    def _place_close_btn(self):
-        self.close_btn.move(
-            self.card.width() - 14 - 2 - self.close_btn.width(),
-            6,
+    def _watch_widget(self, w):
+        w.setMouseTracking(True)
+        w.installEventFilter(self)
+        for c in w.findChildren(QWidget):
+            c.setMouseTracking(True)
+            c.installEventFilter(self)
+
+    def _place_overlay_btns(self):
+        close_x = self.drag_bar.width() - 2 - self.close_btn.width()
+        self.close_btn.move(close_x, 0)
+        self.pin_btn.move(
+            close_x - 2 - self.pin_btn.width(),
+            0,
         )
         self.close_btn.raise_()
-
-    def _below_editor_text(self, pos):
-        offset = self.edit.contentOffset()
-        bottom = None
-        block = self.edit.document().lastBlock()
-        while block.isValid():
-            layout = block.layout()
-            if layout is not None:
-                top_left = self.edit.blockBoundingGeometry(block).translated(
-                    offset
-                ).topLeft()
-                for index in range(layout.lineCount() - 1, -1, -1):
-                    line_rect = layout.lineAt(index).naturalTextRect()
-                    if line_rect.width() > 0:
-                        bottom = top_left.y() + line_rect.bottom()
-                        break
-            if bottom is not None:
-                break
-            block = block.previous()
-        if bottom is None:
-            bottom = offset.y()
-        return pos.y() >= bottom
+        self.pin_btn.raise_()
 
     def eventFilter(self, obj, event):
-        if obj is self.card and event.type() == QEvent.Resize:
-            self._place_close_btn()
+        et = event.type()
+        if obj is self.drag_bar and et == QEvent.Resize:
+            self._place_overlay_btns()
             return False
-        if obj is self.edit.viewport():
-            et = event.type()
+        if (
+            et == QEvent.KeyPress
+            and event.key() == Qt.Key_Escape
+            and self._editing
+        ):
+            self.set_editing(False)
+            return True
+        if (
+            et == QEvent.MouseButtonDblClick
+            and event.button() == Qt.LeftButton
+            and not self._editing
+            and not self._read_only
+            and obj is self.edit.viewport()
+        ):
+            cursor = self.edit.cursorForPosition(event.position().toPoint())
+            self.set_editing(True, cursor=cursor)
+            return True
+        if et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            pos = self.mapFromGlobal(event.globalPosition().toPoint())
+            direction = self._edge(pos)
+            if direction is not None:
+                corners = (
+                    "topleft", "topright", "bottomleft", "bottomright",
+                )
+                if isinstance(obj, QAbstractButton) and direction in corners:
+                    return False
+                self._resize_dir = direction
+                self._resize_start_geo = self.frameGeometry()
+                self._resize_origin = event.globalPosition().toPoint()
+                self._header_press_global = None
+                self._header_drag_offset = None
+                self._header_dragging = False
+                return True
+        elif et == QEvent.MouseMove:
+            if self._resize_dir is not None and event.buttons() & Qt.LeftButton:
+                self._do_resize(event.globalPosition().toPoint())
+                return True
+            if not event.buttons():
+                pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                self._apply_edge_cursor(self._edge(pos))
+        elif et == QEvent.MouseButtonRelease:
+            if self._resize_dir is not None:
+                self._resize_dir = None
+                self._resize_start_geo = None
+                self._resize_origin = None
+                self._apply_edge_cursor(None)
+                return True
+        if obj is self.drag_bar:
             if (
                 et == QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton
             ):
-                if self._below_editor_text(event.position().toPoint()):
-                    global_pos = event.globalPosition().toPoint()
-                    self._blank_press_global = global_pos
-                    self._blank_drag_offset = (
-                        global_pos - self.frameGeometry().topLeft()
-                    )
-                    self._blank_dragging = False
+                global_pos = event.globalPosition().toPoint()
+                self._header_press_global = global_pos
+                self._header_drag_offset = (
+                    global_pos - self.frameGeometry().topLeft()
+                )
+                self._header_dragging = False
             elif (
                 et == QEvent.MouseMove
-                and self._blank_press_global is not None
+                and self._header_press_global is not None
             ):
                 if event.buttons() & Qt.LeftButton:
                     global_pos = event.globalPosition().toPoint()
-                    if not self._blank_dragging:
+                    if not self._header_dragging:
                         moved = (
-                            global_pos - self._blank_press_global
+                            global_pos - self._header_press_global
                         ).manhattanLength()
                         if moved >= QApplication.startDragDistance():
-                            self._blank_dragging = True
-                    if self._blank_dragging:
-                        self.move(global_pos - self._blank_drag_offset)
+                            self._header_dragging = True
+                    if self._header_dragging:
+                        self.move(global_pos - self._header_drag_offset)
                     return True
             elif (
                 et == QEvent.MouseButtonRelease
-                and self._blank_press_global is not None
+                and self._header_press_global is not None
             ):
-                was_dragging = self._blank_dragging
-                self._blank_press_global = None
-                self._blank_drag_offset = None
-                self._blank_dragging = False
+                was_dragging = self._header_dragging
+                self._header_press_global = None
+                self._header_drag_offset = None
+                self._header_dragging = False
                 if was_dragging:
                     return True
         return super().eventFilter(obj, event)
@@ -363,26 +518,16 @@ class DetailWindow(QWidget):
                 self._resize_start_geo = self.frameGeometry()
                 self._resize_origin = event.globalPosition().toPoint()
                 event.accept()
-                return
-            self._drag_pos = (
-                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            )
-            event.accept()
 
     def mouseMoveEvent(self, event):
         if self._resize_dir is not None and event.buttons() & Qt.LeftButton:
             self._do_resize(event.globalPosition().toPoint())
             event.accept()
             return
-        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-            event.accept()
-            return
         if not event.buttons():
             self._apply_edge_cursor(self._edge(event.position()))
 
     def mouseReleaseEvent(self, event):
-        self._drag_pos = None
         self._resize_dir = None
         self._resize_start_geo = None
         self._resize_origin = None

@@ -124,6 +124,7 @@ _TRANSLATIONS = {
         # ---- 详情页 ----
         "detail.title": "任务详情",
         "detail.hint": "修改自动保存",
+        "detail.hint_view": "双击正文开始编辑",
         # ---- 设置窗口 ----
         "settings.title": "设置",
         "settings.presets": "预设",
@@ -230,6 +231,7 @@ _TRANSLATIONS = {
         # ---- Detail page ----
         "detail.title": "Task details",
         "detail.hint": "Changes save automatically",
+        "detail.hint_view": "Double-click the text to edit",
         # ---- Settings window ----
         "settings.title": "Settings",
         "settings.presets": "Presets",

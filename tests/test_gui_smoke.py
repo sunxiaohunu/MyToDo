@@ -3927,6 +3927,20 @@ def test_detail_page_click_and_edit_open_window_autosaves(
     win = w._detail_wins[task.id]
     assert isinstance(win, DetailWindow)
     assert win.edit.toPlainText() == "标题\n正文一\n正文二"
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    viewport = win.edit.viewport()
+    local = QPoint(4, 4)
+    QApplication.sendEvent(
+        viewport,
+        QMouseEvent(
+            QEvent.MouseButtonDblClick,
+            QPointF(local), QPointF(viewport.mapToGlobal(local)),
+            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
+        ),
+    )
+    app.processEvents()
+    assert win._editing is True
     assert not win.edit.isReadOnly()
 
     win.edit.setPlainText("新标题\n新正文")
@@ -4007,10 +4021,16 @@ def test_detail_page_privacy_and_lock_guards(app, tmp_path):
     w.open_task_detail(task.id)
     app.processEvents()
     win = w._detail_wins[task.id]
+    assert win.edit.isReadOnly()
+    assert win._editing is False
+    win.set_editing(True)
+    app.processEvents()
     assert not win.edit.isReadOnly()
     w.set_locked(True)
     app.processEvents()
     assert win.edit.isReadOnly()
+    assert win._editing is False
+    assert win.edit.cursorWidth() == 0
     win.close()
     app.processEvents()
     QTest.mouseClick(
@@ -4085,14 +4105,28 @@ def test_detail_window_translucent_card_without_heading(app, tmp_path):
     )
     assert card_color in win.styleSheet()
     assert "QFrame#detailCard" in win.styleSheet()
+    assert "QFrame#detailSep" in win.styleSheet()
+    assert "QWidget#detailDragBar" not in win.styleSheet()
     assert "border: 1px solid rgba(" in win.styleSheet()
+    sep = w.theme.sep_color
+    sep_color = (
+        f"rgba({sep.red()}, {sep.green()}, {sep.blue()}, {sep.alpha()})"
+    )
+    assert sep_color in win.styleSheet()
+    assert win.sep.objectName() == "detailSep"
+    assert win.sep.height() == 1
+    assert win.sep.isVisible()
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.edit.textCursor().position() == len("标题\n正文")
+    assert not win.edit.textCursor().hasSelection()
     w.close()
 
 
-def test_detail_window_text_starts_near_top_with_floating_close(
+def test_detail_window_header_drag_bar_and_floating_buttons(
     app, tmp_path,
 ):
-    """详情正文贴近卡片顶部,关闭按钮悬浮在右上角且不压住文本区。"""
+    """详情顶部留无文字拖拽栏,图钉与关闭按钮并排悬浮且不压住文本区。"""
     store = TaskStore(tmp_path / "tasks.json")
     task = store.add("标题\n正文")
     store.set_detail_page(task.id, True)
@@ -4104,24 +4138,174 @@ def test_detail_window_text_starts_near_top_with_floating_close(
     win = w._detail_wins[task.id]
     card = win.card
     btn = win.close_btn
+    pin = win.pin_btn
     viewport = win.edit.viewport()
+    btn_top = btn.mapTo(card, QPoint(0, 0))
+    pin_top = pin.mapTo(card, QPoint(0, 0))
 
-    assert btn.parent() is card
-    assert win.edit.mapTo(card, QPoint(0, 0)).y() <= 12
+    assert btn.parent() is win.drag_bar
+    assert pin.parent() is win.drag_bar
+    assert pin.size() == btn.size()
+    assert pin._hover_feedback is True
+    QApplication.sendEvent(pin, QEvent(QEvent.Enter))
+    assert pin._hovered is True
+    QApplication.sendEvent(pin, QEvent(QEvent.Leave))
+    assert pin._hovered is False
+    edit_y = win.edit.mapTo(card, QPoint(0, 0)).y()
+    assert edit_y > win.drag_bar.mapTo(
+        card, QPoint(0, win.drag_bar.height())).y()
+    assert edit_y <= 40
     viewport_right = viewport.mapTo(card, QPoint(viewport.width(), 0)).x()
-    assert viewport_right <= btn.x()
-    assert btn.x() == card.width() - 16 - btn.width()
+    assert viewport_right <= pin_top.x()
+    assert viewport_right <= btn_top.x()
+    assert btn.x() == win.drag_bar.width() - 2 - btn.width()
+    assert btn.y() == 0
+    assert pin.x() + pin.width() < btn.x()
+    assert pin.y() == 0
+    assert (
+        pin.y() + pin.height() // 2
+        == btn.y() + btn.height() // 2
+    )
 
     win.resize(340, 260)
     app.processEvents()
-    assert btn.x() == card.width() - 16 - btn.width()
-    assert btn.y() == 6
+    assert btn.x() == win.drag_bar.width() - 2 - btn.width()
+    assert btn.y() == 0
+    assert pin.x() == btn.x() - 2 - pin.width()
+    assert pin.y() == 0
     win.close()
     w.close()
 
 
-def test_detail_window_drag_blank_editor_area_moves_window(app, tmp_path):
-    """详情编辑框空白处可拖动窗口,正文区域仍交给文本编辑。"""
+def test_detail_window_reading_and_editing_states(app, tmp_path):
+    """详情窗默认阅读态无闪烁光标;双击进入编辑,Esc 退出保存,锁定强制阅读。"""
+    from sticky_tasks.i18n import t
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.hint.text() == t("detail.hint_view")
+
+    viewport = win.edit.viewport()
+    target_local = QPoint(4, 4)
+
+    def dblclick_at(local):
+        QApplication.sendEvent(
+            viewport,
+            QMouseEvent(
+                QEvent.MouseButtonDblClick,
+                QPointF(local), QPointF(viewport.mapToGlobal(local)),
+                Qt.LeftButton, Qt.LeftButton, Qt.NoModifier,
+            ),
+        )
+        app.processEvents()
+
+    expected_position = win.edit.cursorForPosition(target_local).position()
+    dblclick_at(target_local)
+    assert win._editing is True
+    assert not win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 1
+    assert win.hint.text() == t("detail.hint")
+    assert win.edit.textCursor().position() == expected_position
+
+    win.edit.setPlainText("改过\n内容")
+    QTest.keyClick(win.edit, Qt.Key_Escape)
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.hint.text() == t("detail.hint_view")
+    assert store.get(task.id).text == "改过\n内容"
+
+    dblclick_at(target_local)
+    assert win._editing is True
+    win.edit.setPlainText("二次修改\n结束")
+    QTest.keyClick(win.edit, Qt.Key_Escape)
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert store.get(task.id).text == "二次修改\n结束"
+
+    dblclick_at(target_local)
+    assert win._editing is True
+    win.edit.setPlainText("锁定前修改")
+    w.set_locked(True)
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert store.get(task.id).text == "锁定前修改"
+
+    dblclick_at(target_local)
+    win.set_editing(True)
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+
+    w.set_locked(False)
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.hint.text() == t("detail.hint_view")
+    win.close()
+    w.close()
+
+
+def test_detail_window_is_independent_and_can_pin_topmost(
+    app, monkeypatch, tmp_path,
+):
+    """详情窗不隶属主窗口,主窗最小化仍独立显示,并可切换置顶。"""
+    from sticky_tasks import detail_window as dw_module
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+
+    assert win.parent() is None
+    assert win.isWindow()
+    w.showMinimized()
+    app.processEvents()
+    assert win.isVisible()
+    w.showNormal()
+    app.processEvents()
+
+    monkeypatch.setattr(dw_module, "_user32", None)
+    geo = win.geometry()
+    QTest.mouseClick(win.pin_btn, Qt.LeftButton)
+    app.processEvents()
+    assert win._always_on_top is True
+    assert win.pin_btn._pinned is True
+    assert win.windowFlags() & Qt.WindowStaysOnTopHint
+    assert win.geometry() == geo
+
+    QTest.mouseClick(win.pin_btn, Qt.LeftButton)
+    app.processEvents()
+    assert win._always_on_top is False
+    assert win.pin_btn._pinned is False
+    assert not (win.windowFlags() & Qt.WindowStaysOnTopHint)
+    win.close()
+    w.close()
+
+
+def test_detail_window_only_header_drag_moves_window(app, tmp_path):
+    """详情窗仅顶部拖拽栏可移动窗口,正文与下方空白都不再拖动。"""
     store = TaskStore(tmp_path / "tasks.json")
     task = store.add("标题\n正文")
     store.set_detail_page(task.id, True)
@@ -4148,47 +4332,151 @@ def test_detail_window_drag_blank_editor_area_moves_window(app, tmp_path):
         first_geo.topLeft())
     text_local = text_rect.center().toPoint()
 
-    def send(kind, local, global_pos, button, buttons):
-        QApplication.sendEvent(
-            viewport,
-            QMouseEvent(
-                kind, QPointF(local), QPointF(global_pos),
-                button, buttons, Qt.NoModifier,
+    def drag_on(target, start_local, delta):
+        start_global = target.mapToGlobal(start_local)
+        end_global = start_global + delta
+        events = (
+            (
+                QEvent.MouseButtonPress, start_local, start_global,
+                Qt.LeftButton, Qt.LeftButton,
+            ),
+            (
+                QEvent.MouseMove, target.mapFromGlobal(end_global),
+                end_global, Qt.NoButton, Qt.LeftButton,
+            ),
+            (
+                QEvent.MouseButtonRelease, target.mapFromGlobal(end_global),
+                end_global, Qt.LeftButton, Qt.NoButton,
             ),
         )
-
-    def drag(start_local, delta):
-        start_global = viewport.mapToGlobal(start_local)
-        end_global = start_global + delta
-        send(
-            QEvent.MouseButtonPress, start_local, start_global,
-            Qt.LeftButton, Qt.LeftButton,
-        )
-        send(
-            QEvent.MouseMove, viewport.mapFromGlobal(end_global),
-            end_global, Qt.NoButton, Qt.LeftButton,
-        )
-        send(
-            QEvent.MouseButtonRelease, viewport.mapFromGlobal(end_global),
-            end_global, Qt.LeftButton, Qt.NoButton,
-        )
+        for kind, local, global_pos, button, buttons in events:
+            QApplication.sendEvent(
+                target,
+                QMouseEvent(
+                    kind, QPointF(local), QPointF(global_pos),
+                    button, buttons, Qt.NoModifier,
+                ),
+            )
         app.processEvents()
 
     start_pos = win.frameGeometry().topLeft()
-    drag(blank_local, QPoint(40, 30))
+    drag_on(viewport, blank_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == start_pos
+
+    drag_on(viewport, text_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == start_pos
+
+    header = win.drag_bar
+    drag_on(header, QPoint(20, header.height() // 2), QPoint(40, 30))
     assert win.frameGeometry().topLeft() == start_pos + QPoint(40, 30)
-
-    before_right_drag = win.frameGeometry().topLeft()
-    right_local = QPoint(
-        int((text_rect.right() + viewport.width()) / 2),
-        text_rect.center().toPoint().y(),
-    )
-    drag(right_local, QPoint(40, 30))
-    assert win.frameGeometry().topLeft() == before_right_drag
-
-    before_text_drag = win.frameGeometry().topLeft()
-    drag(text_local, QPoint(40, 30))
-    assert win.frameGeometry().topLeft() == before_text_drag
     assert win.edit.toPlainText() == "标题\n正文"
+    win.close()
+    w.close()
+
+
+def test_detail_window_resize_by_dragging_edges_and_corners(app, tmp_path):
+    """详情窗直接拖拽可见边/角即可缩放,悬停时切换缩放光标。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+    win.move(0, 0)
+    win.resize(420, 320)
+    app.processEvents()
+
+    def mouse_event(kind, window_pos, button, buttons):
+        pos = QPointF(window_pos)
+        global_pos = QPointF(win.mapToGlobal(window_pos))
+        return QMouseEvent(
+            kind, pos, global_pos, button, buttons, Qt.NoModifier,
+        )
+
+    def drag(start, delta):
+        end = start + delta
+        press = mouse_event(
+            QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton,
+        )
+        assert win.eventFilter(win.card, press) is True
+        move = mouse_event(
+            QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton,
+        )
+        assert win.eventFilter(win.card, move) is True
+        release = mouse_event(
+            QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton,
+        )
+        assert win.eventFilter(win.card, release) is True
+        app.processEvents()
+
+    hover = mouse_event(
+        QEvent.MouseMove, QPoint(win.width() - 10, win.height() // 2),
+        Qt.NoButton, Qt.NoButton,
+    )
+    win.eventFilter(win.card, hover)
+    cursor = QApplication.overrideCursor()
+    assert cursor is not None and cursor.shape() == Qt.SizeHorCursor
+    win._apply_edge_cursor(None)
+
+    old = win.geometry()
+    drag(QPoint(win.width() - 10, win.height() // 2), QPoint(40, 0))
+    assert win.width() == old.width() + 40
+    assert win.height() == old.height()
+
+    old = win.geometry()
+    drag(
+        QPoint(win.width() - 10, win.height() - 10),
+        QPoint(30, 25),
+    )
+    assert win.width() == old.width() + 30
+    assert win.height() == old.height() + 25
+
+    old = win.geometry()
+    drag(QPoint(10, 10), QPoint(-30, -25))
+    assert win.x() == old.x() - 30
+    assert win.y() == old.y() - 25
+    assert win.width() == old.width() + 30
+    assert win.height() == old.height() + 25
+    win.close()
+    w.close()
+
+
+def test_main_window_activation_puts_main_above_detail(
+    app, monkeypatch, tmp_path,
+):
+    """主窗激活/点击时压住详情窗;置顶详情窗在主窗失焦后恢复置顶。"""
+    from sticky_tasks import detail_window as dw_module
+
+    store = TaskStore(tmp_path / "tasks.json")
+    task = store.add("标题\n正文")
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.show()
+    app.processEvents()
+    w.open_task_detail(task.id)
+    app.processEvents()
+    win = w._detail_wins[task.id]
+
+    monkeypatch.setattr(dw_module, "_user32", None)
+    QApplication.sendEvent(w, QEvent(QEvent.WindowDeactivate))
+    app.processEvents()
+    win.set_always_on_top(True)
+    app.processEvents()
+    assert win._always_on_top is True
+    assert win.windowFlags() & Qt.WindowStaysOnTopHint
+
+    QApplication.sendEvent(w, QEvent(QEvent.WindowActivate))
+    app.processEvents()
+    assert win._main_active is True
+    assert win._always_on_top is True
+    assert not (win.windowFlags() & Qt.WindowStaysOnTopHint)
+
+    QApplication.sendEvent(w, QEvent(QEvent.WindowDeactivate))
+    app.processEvents()
+    assert win._main_active is False
+    assert win.windowFlags() & Qt.WindowStaysOnTopHint
     win.close()
     w.close()

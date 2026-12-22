@@ -50,6 +50,7 @@ from .app_settings import AppSettings, Theme
 from .settings_dialog import SettingsWindow
 from .history_window import HistoryWindow
 from .detail_window import DetailWindow
+from .pin_button import PinButton
 from .markdown_io import (
     export_markdown as build_markdown,
     markdown_pages,
@@ -314,66 +315,6 @@ class MinimizeButton(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
-
-
-class PinButton(QWidget):
-    """图钉按钮:置顶/取消置顶。置顶态竖立并高亮,未置顶倾斜置灰。"""
-    toggled = Signal(bool)
-
-    def __init__(self, pinned=False, parent=None):
-        super().__init__(parent)
-        self._pinned = pinned
-        self._color = QColor("#8e9099")
-        self._accent = QColor("#5ea0ff")
-        self._sync_tooltip()
-
-    def set_theme(self, theme: Theme):
-        self._color = theme.icon_color
-        self._accent = theme.accent_color
-        self.update()
-
-    def set_pinned(self, pinned):
-        self._pinned = pinned
-        self._sync_tooltip()
-        self.update()
-
-    def _sync_tooltip(self):
-        self.setToolTip(
-            t("main.pin_tooltip_on") if self._pinned else t("main.pin_tooltip_off"),
-        )
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        color = self._accent if self._pinned else self._color
-        pen = QPen(color, 1.7)
-        pen.setCapStyle(Qt.RoundCap)
-        pen.setJoinStyle(Qt.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        p.save()
-        p.translate(14.0, 14.0)
-        if not self._pinned:
-            p.rotate(45.0)  # 未置顶时图钉倾斜,表示"未钉住"
-        # 图钉头:上方小倒三角 + 下方大正三角,两角在交接处大幅重叠。
-        # 沿融合后的外轮廓一笔画出,重叠区不显示内部轮廓:
-        # (±1.47,-2.1) 是两个三角形侧边的交点,小三角尖角深伸至大三角近底部。
-        head = QPainterPath()
-        head.moveTo(-3.2, -7.5)
-        head.lineTo(3.2, -7.5)
-        head.lineTo(1.47, -2.1)    # 小三角右缘下行至重叠交点
-        head.lineTo(5.2, 4.0)      # 接大三角右缘下行至底角
-        head.lineTo(-5.2, 4.0)
-        head.lineTo(-1.47, -2.1)   # 大三角左缘上行至重叠交点
-        head.closeSubpath()        # 闭合回起点(小三角左缘)
-        p.drawPath(head)
-        p.drawLine(QPointF(0.0, 4.0), QPointF(0.0, 8.5))
-        p.restore()
-        p.end()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.toggled.emit(not self._pinned)
 
 
 class EyeButton(QWidget):
@@ -1233,7 +1174,7 @@ class MainWindow(QWidget):
             return
         win = DetailWindow(
             task_id, task.text, self.theme,
-            read_only=self._locked, parent=self,
+            read_only=self._locked,
         )
         win.text_saved.connect(self.on_detail_text_saved)
         win.closed.connect(self._on_detail_closed)
@@ -2204,6 +2145,17 @@ class MainWindow(QWidget):
                 return True, 0
         return super().nativeEvent(event_type, message)
 
+    def event(self, event):
+        et = event.type()
+        if et == QEvent.WindowActivate:
+            self.raise_()
+            for win in list(self._detail_wins.values()):
+                win.set_main_active(True)
+        elif et == QEvent.WindowDeactivate:
+            for win in list(self._detail_wins.values()):
+                win.set_main_active(False)
+        return super().event(event)
+
     def showEvent(self, event):
         """每次窗口(重)显示后按当前置顶设置校正层级。
 
@@ -2366,6 +2318,7 @@ class MainWindow(QWidget):
 
     # ---- 拖动窗口(点空白区域拖动) + 边缘 resize----
     def mousePressEvent(self, event):
+        self.raise_()
         if event.button() == Qt.LeftButton:
             direction = self._edge(event.position())
             if direction is not None:
