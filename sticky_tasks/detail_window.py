@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt, Signal, QTimer, QEvent
 from PySide6.QtGui import QFont, QCursor, QTextCursor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit, QFrame,
-    QPushButton, QAbstractButton, QApplication,
+    QPushButton, QAbstractButton, QApplication, QScrollBar,
 )
 
 from .i18n import t
@@ -178,6 +178,7 @@ class DetailWindow(QWidget):
         self.edit.setReadOnly(True)
         self.edit.setCursorWidth(0)
         self.edit.setFocusPolicy(Qt.ClickFocus)
+        self.edit.viewport().setCursor(Qt.ArrowCursor)
         self.edit.textChanged.connect(self._on_text_changed)
         root.addWidget(self.edit, 1)
 
@@ -240,6 +241,7 @@ class DetailWindow(QWidget):
             if editing and cursor is not None:
                 self.edit.setTextCursor(cursor)
             return
+        self._finish_window_drag()
         self._editing = editing
         if editing:
             self.edit.setReadOnly(False)
@@ -254,7 +256,12 @@ class DetailWindow(QWidget):
             self.edit.setReadOnly(True)
             self.edit.setCursorWidth(0)
             self.edit.clearFocus()
+        self._sync_edit_cursor()
         self.hint.setText(t("detail.hint") if editing else t("detail.hint_view"))
+
+    def _sync_edit_cursor(self):
+        shape = Qt.IBeamCursor if self._editing else Qt.ArrowCursor
+        self.edit.viewport().setCursor(shape)
 
     def set_read_only(self, read_only):
         """锁定/隐私模式下禁止编辑并强制留在阅读态。"""
@@ -266,6 +273,7 @@ class DetailWindow(QWidget):
                 self.edit.setReadOnly(True)
                 self.edit.setCursorWidth(0)
                 self.edit.clearFocus()
+                self._sync_edit_cursor()
 
     def set_theme(self, theme):
         self._theme = theme
@@ -315,6 +323,11 @@ class DetailWindow(QWidget):
         if self._always_on_top:
             self._sync_topmost()
 
+    def event(self, event):
+        if event.type() == QEvent.WindowDeactivate and self._editing:
+            self.set_editing(False)
+        return super().event(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_topmost_native(
@@ -334,6 +347,48 @@ class DetailWindow(QWidget):
         )
         if x != geo.left() or y != geo.top():
             self.move(x, y)
+
+    def _start_window_drag(self, global_pos):
+        self._header_press_global = global_pos
+        self._header_drag_offset = (
+            global_pos - self.frameGeometry().topLeft()
+        )
+        self._header_dragging = False
+
+    def _update_window_drag(self, global_pos):
+        if self._header_press_global is None:
+            return
+        if not self._header_dragging:
+            moved = (
+                global_pos - self._header_press_global
+            ).manhattanLength()
+            if moved >= QApplication.startDragDistance():
+                self._header_dragging = True
+        if self._header_dragging:
+            self.move(global_pos - self._header_drag_offset)
+
+    def _finish_window_drag(self):
+        was_dragging = self._header_dragging
+        self._header_press_global = None
+        self._header_drag_offset = None
+        self._header_dragging = False
+        return was_dragging
+
+    def _is_header_target(self, obj):
+        return obj is self.drag_bar or (
+            isinstance(obj, QWidget) and self.drag_bar.isAncestorOf(obj)
+        )
+
+    def _can_drag_from(self, obj):
+        if obj is self.drag_bar:
+            return True
+        if self._editing:
+            return False
+        if isinstance(obj, QAbstractButton) or obj is self.pin_btn:
+            return False
+        if isinstance(obj, QScrollBar):
+            return False
+        return True
 
     def _edge(self, pos):
         x, y = pos.x(), pos.y()
@@ -434,13 +489,21 @@ class DetailWindow(QWidget):
                 self._resize_dir = direction
                 self._resize_start_geo = self.frameGeometry()
                 self._resize_origin = event.globalPosition().toPoint()
-                self._header_press_global = None
-                self._header_drag_offset = None
-                self._header_dragging = False
+                self._finish_window_drag()
                 return True
+            if self._editing and self._is_header_target(obj):
+                self.set_editing(False)
+            if self._can_drag_from(obj):
+                self._start_window_drag(event.globalPosition().toPoint())
         elif et == QEvent.MouseMove:
             if self._resize_dir is not None and event.buttons() & Qt.LeftButton:
                 self._do_resize(event.globalPosition().toPoint())
+                return True
+            if (
+                self._header_press_global is not None
+                and event.buttons() & Qt.LeftButton
+            ):
+                self._update_window_drag(event.globalPosition().toPoint())
                 return True
             if not event.buttons():
                 pos = self.mapFromGlobal(event.globalPosition().toPoint())
@@ -452,42 +515,8 @@ class DetailWindow(QWidget):
                 self._resize_origin = None
                 self._apply_edge_cursor(None)
                 return True
-        if obj is self.drag_bar:
-            if (
-                et == QEvent.MouseButtonPress
-                and event.button() == Qt.LeftButton
-            ):
-                global_pos = event.globalPosition().toPoint()
-                self._header_press_global = global_pos
-                self._header_drag_offset = (
-                    global_pos - self.frameGeometry().topLeft()
-                )
-                self._header_dragging = False
-            elif (
-                et == QEvent.MouseMove
-                and self._header_press_global is not None
-            ):
-                if event.buttons() & Qt.LeftButton:
-                    global_pos = event.globalPosition().toPoint()
-                    if not self._header_dragging:
-                        moved = (
-                            global_pos - self._header_press_global
-                        ).manhattanLength()
-                        if moved >= QApplication.startDragDistance():
-                            self._header_dragging = True
-                    if self._header_dragging:
-                        self.move(global_pos - self._header_drag_offset)
-                    return True
-            elif (
-                et == QEvent.MouseButtonRelease
-                and self._header_press_global is not None
-            ):
-                was_dragging = self._header_dragging
-                self._header_press_global = None
-                self._header_drag_offset = None
-                self._header_dragging = False
-                if was_dragging:
-                    return True
+            if self._header_press_global is not None:
+                self._finish_window_drag()
         return super().eventFilter(obj, event)
 
     def _do_resize(self, global_pos):
@@ -517,6 +546,11 @@ class DetailWindow(QWidget):
                 self._resize_dir = direction
                 self._resize_start_geo = self.frameGeometry()
                 self._resize_origin = event.globalPosition().toPoint()
+                self._finish_window_drag()
+                event.accept()
+                return
+            if not self._editing:
+                self._start_window_drag(event.globalPosition().toPoint())
                 event.accept()
 
     def mouseMoveEvent(self, event):
@@ -524,10 +558,18 @@ class DetailWindow(QWidget):
             self._do_resize(event.globalPosition().toPoint())
             event.accept()
             return
+        if (
+            self._header_press_global is not None
+            and event.buttons() & Qt.LeftButton
+        ):
+            self._update_window_drag(event.globalPosition().toPoint())
+            event.accept()
+            return
         if not event.buttons():
             self._apply_edge_cursor(self._edge(event.position()))
 
     def mouseReleaseEvent(self, event):
+        self._finish_window_drag()
         self._resize_dir = None
         self._resize_start_geo = None
         self._resize_origin = None

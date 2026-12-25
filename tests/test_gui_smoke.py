@@ -3904,6 +3904,38 @@ def test_detail_page_menu_toggles_summary_without_affecting_normal_rows(
     w.close()
 
 
+def test_link_rows_cannot_be_set_as_detail_page(
+    app, monkeypatch, tmp_path,
+):
+    """文件、文件夹和网址链接行不提供设为详情页,直接切换也不生效。"""
+    from sticky_tasks.i18n import t
+
+    target = tmp_path / "blocked.md"
+    target.write_text("x", encoding="utf-8")
+    folder = tmp_path / "blocked-folder"
+    folder.mkdir()
+    cases = (
+        str(target),
+        str(folder),
+        "https://example.com/detail-blocked",
+    )
+    for index, text in enumerate(cases):
+        root = tmp_path / f"link_case_{index}"
+        root.mkdir()
+        store, w, task, _opened = _path_window(root, text, monkeypatch)
+        item = w._active_items[task.id]
+        assert item._link_row is True
+        labels = _context_menu_labels_and_choose(app, monkeypatch, item)
+        assert t("task.refresh_link") in labels
+        assert t("task.detail_set") not in labels
+        assert t("task.detail_unset") not in labels
+
+        item._toggle_detail_page()
+        assert item.task.detail_page is False
+        assert store.get(task.id).detail_page is False
+        w.close()
+
+
 def test_detail_page_click_and_edit_open_window_autosaves(
     app, monkeypatch, tmp_path,
 ):
@@ -4178,7 +4210,7 @@ def test_detail_window_header_drag_bar_and_floating_buttons(
 
 
 def test_detail_window_reading_and_editing_states(app, tmp_path):
-    """详情窗默认阅读态无闪烁光标;双击进入编辑,Esc 退出保存,锁定强制阅读。"""
+    """详情窗默认阅读态无闪烁光标;双击进入编辑,Esc/点抬头/脱焦退出保存,锁定强制阅读。"""
     from sticky_tasks.i18n import t
 
     store = TaskStore(tmp_path / "tasks.json")
@@ -4194,6 +4226,7 @@ def test_detail_window_reading_and_editing_states(app, tmp_path):
     assert win._editing is False
     assert win.edit.isReadOnly()
     assert win.edit.cursorWidth() == 0
+    assert win.edit.viewport().cursor().shape() == Qt.ArrowCursor
     assert win.hint.text() == t("detail.hint_view")
 
     viewport = win.edit.viewport()
@@ -4215,6 +4248,7 @@ def test_detail_window_reading_and_editing_states(app, tmp_path):
     assert win._editing is True
     assert not win.edit.isReadOnly()
     assert win.edit.cursorWidth() == 1
+    assert win.edit.viewport().cursor().shape() == Qt.IBeamCursor
     assert win.hint.text() == t("detail.hint")
     assert win.edit.textCursor().position() == expected_position
 
@@ -4224,6 +4258,7 @@ def test_detail_window_reading_and_editing_states(app, tmp_path):
     assert win._editing is False
     assert win.edit.isReadOnly()
     assert win.edit.cursorWidth() == 0
+    assert win.edit.viewport().cursor().shape() == Qt.ArrowCursor
     assert win.hint.text() == t("detail.hint_view")
     assert store.get(task.id).text == "改过\n内容"
 
@@ -4238,12 +4273,36 @@ def test_detail_window_reading_and_editing_states(app, tmp_path):
 
     dblclick_at(target_local)
     assert win._editing is True
+    win.edit.setPlainText("点击抬头退出")
+    QTest.mouseClick(
+        win.drag_bar, Qt.LeftButton, pos=QPoint(20, 14))
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.hint.text() == t("detail.hint_view")
+    assert store.get(task.id).text == "点击抬头退出"
+
+    dblclick_at(target_local)
+    assert win._editing is True
+    win.edit.setPlainText("脱焦退出")
+    QApplication.sendEvent(win, QEvent(QEvent.WindowDeactivate))
+    app.processEvents()
+    assert win._editing is False
+    assert win.edit.isReadOnly()
+    assert win.edit.cursorWidth() == 0
+    assert win.hint.text() == t("detail.hint_view")
+    assert store.get(task.id).text == "脱焦退出"
+
+    dblclick_at(target_local)
+    assert win._editing is True
     win.edit.setPlainText("锁定前修改")
     w.set_locked(True)
     app.processEvents()
     assert win._editing is False
     assert win.edit.isReadOnly()
     assert win.edit.cursorWidth() == 0
+    assert win.edit.viewport().cursor().shape() == Qt.ArrowCursor
     assert store.get(task.id).text == "锁定前修改"
 
     dblclick_at(target_local)
@@ -4304,8 +4363,10 @@ def test_detail_window_is_independent_and_can_pin_topmost(
     w.close()
 
 
-def test_detail_window_only_header_drag_moves_window(app, tmp_path):
-    """详情窗仅顶部拖拽栏可移动窗口,正文与下方空白都不再拖动。"""
+def test_detail_window_drag_anywhere_in_reading_only_header_in_editing(
+    app, tmp_path,
+):
+    """阅读态拖拽窗口任意位置可移动;编辑态仅顶部拖拽栏可移动。"""
     store = TaskStore(tmp_path / "tasks.json")
     task = store.add("标题\n正文")
     store.set_detail_page(task.id, True)
@@ -4361,9 +4422,27 @@ def test_detail_window_only_header_drag_moves_window(app, tmp_path):
 
     start_pos = win.frameGeometry().topLeft()
     drag_on(viewport, blank_local, QPoint(40, 30))
-    assert win.frameGeometry().topLeft() == start_pos
+    assert win.frameGeometry().topLeft() == start_pos + QPoint(40, 30)
 
+    win.move(start_pos)
+    app.processEvents()
+    drag_on(viewport, text_local, QPoint(-30, 20))
+    assert win.frameGeometry().topLeft() == start_pos + QPoint(-30, 20)
+
+    win.move(start_pos)
+    app.processEvents()
+    drag_on(win.sep, QPoint(win.sep.width() // 2, 0), QPoint(25, 15))
+    assert win.frameGeometry().topLeft() == start_pos + QPoint(25, 15)
+
+    win.move(start_pos)
+    win.set_editing(True)
+    app.processEvents()
+    assert win._editing is True
     drag_on(viewport, text_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == start_pos
+    drag_on(viewport, blank_local, QPoint(40, 30))
+    assert win.frameGeometry().topLeft() == start_pos
+    drag_on(win.sep, QPoint(win.sep.width() // 2, 0), QPoint(40, 30))
     assert win.frameGeometry().topLeft() == start_pos
 
     header = win.drag_bar

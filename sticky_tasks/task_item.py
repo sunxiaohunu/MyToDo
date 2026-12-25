@@ -1414,6 +1414,11 @@ class TaskItem(QWidget):
         """显式切换详情页标记:列表只改展示,正文仍在原任务里。"""
         if self._locked:
             return
+        if (
+            not self.task.detail_page
+            and (self._link_row or looks_like_link(self.task.text))
+        ):
+            return
         self.task.detail_page = not bool(self.task.detail_page)
         self._sync_open()
         self.detail_changed.emit(self.task.id, self.task.detail_page)
@@ -2299,10 +2304,14 @@ class TaskItem(QWidget):
             and looks_like_link(self.task.text)
         ):
             act_refresh = menu.addAction(t("task.refresh_link"))
-        act_detail = menu.addAction(
-            t("task.detail_unset") if self.task.detail_page
-            else t("task.detail_set")
-        )
+        act_detail = None
+        if self.task.detail_page or not (
+            self._link_row or looks_like_link(self.task.text)
+        ):
+            act_detail = menu.addAction(
+                t("task.detail_unset") if self.task.detail_page
+                else t("task.detail_set")
+            )
         act_private = None
         act_private_link = None
         if self._link_row:
