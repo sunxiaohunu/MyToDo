@@ -3904,6 +3904,33 @@ def test_detail_page_menu_toggles_summary_without_affecting_normal_rows(
     w.close()
 
 
+def test_detail_page_single_line_text_is_elided_in_single_line(
+    app, tmp_path,
+):
+    """无换行的长文本设为详情页后,主界面只占一行并尾部省略,不展开全文。"""
+    store = TaskStore(tmp_path / "tasks.json")
+    full = "单行详情正文" * 40
+    task = store.add(full)
+    store.set_detail_page(task.id, True)
+    w = MainWindow(store, settings_path=tmp_path / "settings.json")
+    w.resize(300, 460)
+    w.show()
+    app.processEvents()
+    item = w._active_items[task.id]
+    label = item.label
+
+    assert label.wordWrap() is False
+    shown = _detail_shown_text(item)
+    assert "\n" not in shown
+    assert shown != full
+    assert "…" in shown
+    assert full.startswith(shown.rstrip("…"))
+    assert item.task.text == full
+    assert label.fontMetrics().horizontalAdvance(shown) <= item.width()
+    assert label.height() <= label.fontMetrics().lineSpacing() + 8
+    w.close()
+
+
 def test_link_rows_cannot_be_set_as_detail_page(
     app, monkeypatch, tmp_path,
 ):

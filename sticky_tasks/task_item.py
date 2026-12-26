@@ -1159,11 +1159,11 @@ class TaskItem(QWidget):
         return first
 
     def _display_text(self):
-        """展示层文本:隐藏态用固定掩码;详情页只显示首行摘要。"""
+        """展示层文本:隐藏态用固定掩码;详情页只显示首行摘要,超宽在行高计算时省略。"""
         if self._content_hidden:
             return TEXT_MASK
         if getattr(self.task, "detail_page", False):
-            return wrap_for_label(self._summary_text())
+            return self._summary_text()
         return wrap_for_label(self.task.text or "")
 
     def set_task_text(self, text):
@@ -1503,7 +1503,7 @@ class TaskItem(QWidget):
 
     def _apply_link_label(self):
         """链接行单行展示,超宽时由 _fit_label_height 做中部省略;
-        链接行不弹悬停提示,其它行照旧任意字符换行。"""
+        详情页行同样单行展示,超宽时尾部省略;其它行照旧任意字符换行。"""
         self.label.setToolTip("")
         self.label.setCursor(QCursor(self._default_label_cursor()))
         if self._open_path:
@@ -1515,12 +1515,18 @@ class TaskItem(QWidget):
             self.label.setText(
                 TEXT_MASK if self.task.link_private else self.task.text)
         else:
-            self.label.setWordWrap(True)
-            self.label.setText(self._display_text())
             if self._link_hover_count:   # 不再是链接行,撤掉悬停监听
                 self._reset_link_hover()
             if self._keyword_editing:    # 不再是链接行,关键词输入框收起
                 self._cancel_keyword_edit()
+            if getattr(self.task, "detail_page", False):
+                self.label.setWordWrap(False)
+                self.label.setSizePolicy(
+                    QSizePolicy.Ignored, QSizePolicy.Preferred)
+                self.label.setText(self._display_text())
+            else:
+                self.label.setWordWrap(True)
+                self.label.setText(self._display_text())
         self._sync_keyword_chip()
 
     def _sync_keyword_chip(self):
@@ -1933,12 +1939,25 @@ class TaskItem(QWidget):
             # 显示时会把滚动内容瞬间撑宽,同页其他行跟着重新省略。宽度只由
             # 上面的 max 上限决定。
             self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        elif getattr(self.task, "detail_page", False):
+            # 详情页行只展示首行摘要:单行排版,超宽时尾部省略,无换行
+            # 长文本也不会在主界面展开全文。
+            fm = self.label.fontMetrics()
+            if self._content_hidden:
+                shown = TEXT_MASK
+            else:
+                shown = fm.elidedText(
+                    self._summary_text(), Qt.ElideRight, max(text_width, 40),
+                )
+            if self.label.text() != shown:
+                self.label.setText(shown)
+            natural = fm.horizontalAdvance(shown) + 4
+            self.label.setMinimumWidth(0)
+            self.label.setMaximumWidth(max(40, min(natural, text_width)))
+            self.label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         elif self._level == 0:
-            natural_text = (
-                TEXT_MASK if self._content_hidden else self._summary_text()
-            ) if getattr(self.task, "detail_page", False) else self.task.text
             natural = (
-                self.label.fontMetrics().horizontalAdvance(natural_text) + 4
+                self.label.fontMetrics().horizontalAdvance(self.task.text) + 4
             )
             # 用上限而不是 setFixedWidth:固定宽度会给整行一个硬下限,
             # 窗口收窄时长文本不能再重新换行。上限 + Preferred 让布局
